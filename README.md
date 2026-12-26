@@ -1,4 +1,40 @@
-# NemoChonk native engine
+# NemoChonk native engine, FITQ2 fork
+
+This is [nemochonk-engine](https://github.com/BeebroxAI/nemochonk-engine) P45 with support for FITQ2 weights.
+
+> **Experimental.** As of 26 December 2026 the engine builds and its FITQ2 kernels passed separate tests, but the full model has not yet run with
+> FITQ2 on the R9700s. There are no FITQ2 speed or accuracy results yet. All figures below are from the EXL3 engine.
+
+## FITQ2
+
+It runs as a hybrid: 25 of the 36 expert layers and 413 other matrices come from the 3.5-bit FITQ2 files, the other 11 expert layers stay in 3.0-bit EXL3.
+That is what fits into the memory of these three GPUs with 1,048,576 positions. **Both sets of model files are needed.**
+
+The FITQ2 files are [Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw)
+at revision `382e7a98a2a53b4e49c1c2e84782aa638bafaaef`, 183 GB. The EXL3 files are described [below](#model-files).
+
+Build as described [below](#build), then set three variables before starting the server:
+
+```bash
+export K5_PLAN_JSON=$PWD/full/fitq2-plan.json
+export K5_PREPARED_JSON=$PWD/full/fitq2-data.json
+export K5_FITQ_CKPT=~/models/nemochonk-fitq2
+```
+
+Without `K5_PLAN_JSON` the engine uses only the EXL3 files, like the original.
+
+| Path | Contents |
+|---|---|
+| `src/fitq2/` | loader, Hadamard rotation, matrix and expert kernels, placement and routing |
+| `src/full_model.hip` | the engine with the FITQ2 path added |
+| `full/fitq2-plan.json` | which layers stay in EXL3 and which GPU holds each expert |
+| `full/fitq2-data.json` | sizes and offsets of the FITQ2 tensors for that plan |
+
+There is no release archive of this fork. The tests of the FITQ2 kernels are not included, because they need extracts of the model files.
+
+The rest of this page describes the original engine.
+
+## The original engine
 
 Runs NemoChonk Flash 422B A24B (EXL3, 3.0 bits per weight) on two Radeon AI PRO R9700 and the GPU of a Ryzen AI MAX+ 395 (Strix Halo), with an
 OpenAI-compatible API and 1,048,576 positions of context. The kernels are written in HIP for exactly these GPUs (`gfx1201` and `gfx1151`).
@@ -137,11 +173,13 @@ python3 scripts/package_runtime.py VERSION PYTHON_FOLDER SITE_PACKAGES OUTPUT_FO
 
 - [Mia's AI Lab](https://huggingface.co/Mia-AiLab) ([@MiaAI_lab](https://x.com/MiaAI_lab)): the 3.0-bit EXL3 quantization, the 36 base shards and the MTP block that this engine runs
 - [turboderp](https://github.com/turboderp-org/exllamav3): the EXL3 format and ExLlamaV3
+- [Morrowmake](https://github.com/Morrowmake/fitq): the FITQ format
+- [Niels Lohmann](https://github.com/nlohmann/json): JSON for Modern C++
 - [jayleaton](https://huggingface.co/jayleaton/NemoChonk-Flash-422B-A24B-EXL3-TensorFold): the drafter head
 - [mrfakename](https://huggingface.co/mrfakename/NemoChonk-Flash-422B-A24B-Preview-HF): the chat template
 - [Mistral AI](https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview): the base model
 
 ## Licence
 
-The engine is under the [Apache License 2.0](LICENSE). [NOTICE](NOTICE) lists the parts that are not: the chat template, which is under Mistral's licence, and the HumanEval tasks.
+The engine is under the [Apache License 2.0](LICENSE). [NOTICE](NOTICE) lists the parts that are not: the chat template, which is under Mistral's licence, the JSON library and the HumanEval tasks.
 The release also contains Python, ROCm and other libraries; their licences and sources are in `licenses/` of the archive (`deploy/licenses/` here).

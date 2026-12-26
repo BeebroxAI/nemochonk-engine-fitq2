@@ -11,6 +11,10 @@ The EXL3 format is from ExLlamaV3 by turboderp
 (https://github.com/turboderp-org/exllamav3).
 The drafter head is from jayleaton
 (https://huggingface.co/jayleaton/NemoChonk-Flash-422B-A24B-EXL3-TensorFold).
+The FITQ2 code in src/fitq2 implements the FITQ format and decodes FITQ trellis
+codebooks developed by Morrowmake (https://github.com/Morrowmake/fitq),
+Copyright 2026 Morrowmake, Apache License 2.0.
+The 3.5-bit FITQ2 quantization is also by Mia's AI Lab.
 The base model is by Mistral AI
 (https://huggingface.co/mistralai/NemoChonk-Flash-422B-A24B-Preview).
 
@@ -20,6 +24,8 @@ Not under the Apache License
   https://huggingface.co/mrfakename/NemoChonk-Flash-422B-A24B-Preview-HF and is
   under the Mistral 5 Ecosystem Open-Weight License
   (mistral-5-ecosystem.md in the licence folder).
+- third_party/nlohmann is JSON for Modern C++ 3.12.0, Copyright (c) 2013-2025
+  Niels Lohmann, MIT License (nlohmann-json-MIT.txt in the licence folder).
 - The HumanEval tasks in results/humaneval-p42.json are from
   https://github.com/openai/human-eval, Copyright (c) OpenAI, MIT License
   (human-eval-MIT.txt in the licence folder).

@@ -12,6 +12,8 @@ build_dir.mkdir(parents=True, exist_ok=True)
 exl3_source = os.environ.get("EXL3_SRC", str(root / "src/exl3.hip"))
 full_model_source = os.environ.get("FULL_MODEL_SRC", str(root / "src/full_model.hip"))
 gdp_source = os.environ.get("GDP_SRC", str(root / "src/gdp_decode.hip"))
+fitq2_sources = ["src/fitq2/" + name for name in (
+    "fitq_loader.cpp", "fitq_hadamard.cpp", "fitq_hadamard.hip", "fitq_linear.hip", "fitq_experts.hip", "fitq_k5_loader.cpp")]
 sysroot = root / "toolchain/sysroot"
 rocm = root / "toolchain/rocm-python"
 cxx_include = sysroot / "usr/include/c++/16"
@@ -39,7 +41,7 @@ common = [
     "--rocm-device-lib-path=" + str(rocm / "_rocm_sdk_core/lib/llvm/amdgcn/bitcode"),
     "--offload-arch=gfx1201", "--offload-arch=gfx1151",
     "-O2", "-std=c++20", "-ffp-contract=off", "-fno-fast-math",
-    "-D__HIP_PLATFORM_AMD__", "-I" + str(root / "src"), "-pthread",
+    "-D__HIP_PLATFORM_AMD__", "-I" + str(root / "src"), "-I" + str(root / "src/fitq2"), "-I" + str(root / "third_party"), "-pthread",
 ]
 for output, sources in [
     ("exl3_decode_test", ["tests/exl3_decode_test.cpp", "src/exl3.hip"]),
@@ -54,8 +56,8 @@ for output, sources in [
     ("native_block", ["src/native_block.hip", "src/exl3.hip"]),
     ("dsa_sequence_test", ["src/dsa_sequence.hip", "src/exl3.hip"]),
     ("dense_ffn_test", ["src/dense_ffn_test.hip", "src/exl3.hip"]),
-    ("full_model", ["src/full_model.hip", "src/exl3.hip", "src/gdp_decode.hip"]),
-    ("libnemochonk.so", ["src/full_model.hip", "src/exl3.hip", "src/gdp_decode.hip"]),
+    ("full_model", ["src/full_model.hip", "src/exl3.hip", "src/gdp_decode.hip", *fitq2_sources]),
+    ("libnemochonk.so", ["src/full_model.hip", "src/exl3.hip", "src/gdp_decode.hip", *fitq2_sources]),
     ("topology", ["src/topology.cpp"]),
     ("peer_copy_check", ["tests/peer_copy_check.cpp"]),
 ]:

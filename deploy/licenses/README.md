@@ -23,6 +23,7 @@ That commit has the build scripts and patches of the `librocm_sysdeps_*` librari
 | `python/` | CPython 3.12.16, build of python-build-standalone | `python.txt` | https://github.com/astral-sh/python-build-standalone |
 | `tokenizers` | 0.23.3 | `tokenizers-Apache-2.0.txt` | https://github.com/huggingface/tokenizers |
 | `jinja2`, `markupsafe` | 3.1.6, 3.0.4 | in their `dist-info` folders | https://github.com/pallets |
+| JSON for Modern C++, compiled into `libnemochonk.so` | 3.12.0 | `nlohmann-json-MIT.txt` | https://github.com/nlohmann/json |
 | `scripts/chat_template.jinja` | | `mistral-5-ecosystem.md` | https://huggingface.co/mrfakename/NemoChonk-Flash-422B-A24B-Preview-HF |
 
 `human-eval-MIT.txt` is for the HumanEval tasks in `results/humaneval-p42.json`, which is only in the repository.

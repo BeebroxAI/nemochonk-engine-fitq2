@@ -12,6 +12,7 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 FILES = [
     "README.md", "LICENSE", "NOTICE", "CONFIGURATION.md", "build/libnemochonk.so", "full/full.manifest", "full/blocks.tsv",
+    "full/fitq2-plan.json", "full/fitq2-data.json",
     "scripts/native_server.py", "scripts/chat_template.jinja", "scripts/check_checkpoint.py", "scripts/checkpoint.sha256",
     "scripts/test_native_server.py", "scripts/test_native_api.py",
 ]
