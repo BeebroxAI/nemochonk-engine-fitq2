@@ -418,7 +418,7 @@ public:
             if (s.running && (!session_ || order(s) < order(*session_))) session_ = &s;
         Session& chosen = *session_;
         // The logs describe the rows of one session.
-        const bool together = batch_ >= PICKS * int(sessions_.size()) && !logits_out_ && !routes_out_.is_open() &&
+        const bool together = batch_ >= MAX_PICKS * int(sessions_.size()) && !logits_out_ && !routes_out_.is_open() &&
             std::all_of(sessions_.begin(), sessions_.end(), [](const Session& s) { return s.running && !s.cancelled && s.generating(); });
         const auto started = std::chrono::steady_clock::now();
         std::vector<Part> parts;
@@ -428,8 +428,8 @@ public:
             int row = 0;
             for (Session& s : sessions_) {
                 if (&s != &chosen && !together) continue;
-                if (together && s.picks > PICKS) {
-                    s.picks = PICKS;
+                if (together && s.picks > shared_picks_) {
+                    s.picks = shared_picks_;
                     --s.outcome.drafted;
                 }
                 parts.push_back({&s, s.tokens, row, s.picks, int(s.cached.size())});
@@ -545,9 +545,8 @@ private:
     static constexpr int EXPERT_SLICE = 128 * 5;  // products per expert launch slice, a multiple of the largest matrix size
     static constexpr int SCORE_TOKENS = 64;  // tokens per index score slice
     static constexpr int TOPK_ALONE = 32768;  // most positions select_topk handles without the tiled launches
-    static constexpr int PICKS = 2;  // rows of logits per chat when both generate: one draft and the token before it
-    static constexpr int MAX_PICKS = 3;  // of a chat that generates alone
-    static_assert(MAX_PICKS <= 2 * PICKS);  // the buffers have rows for two chats
+    static constexpr int PICKS = 2;  // rows of logits per chat with one draft: the draft and the token before it
+    static constexpr int MAX_PICKS = 3;  // with two drafts
     static constexpr const char* TOKEN_TABLE = "tok_embeddings.weight";  // in host memory, whatever the manifest says
     struct Snapshot { int position = -1; uint64_t used = 0; char* state = nullptr; };
     // A chat with its cached state and, while `running`, its request. Between
@@ -560,7 +559,7 @@ private:
         std::vector<int> cached;
         int base = 0;  // DSA row of its first token
         std::array<Snapshot, 4> snapshots;
-        char *gdp_state = nullptr, *before_draft = nullptr;  // the second only until the draft's call has been judged
+        char *gdp_state = nullptr, *before_draft = nullptr, *before_two_drafts = nullptr;  // the last two only until the drafts' call has been judged
         Drafter drafter{};  // with its own rows
         uint64_t used = 0;
         bool running = false, cancelled = false;
@@ -587,7 +586,6 @@ private:
     uint64_t clock_ = 0;
     char* gdp_state_ = nullptr;  // of each session
     size_t gdp_state_bytes_ = 0;
-    char* before_two_drafts_ = nullptr;  // only one chat at a time drafts two tokens
 
     int position() const { return session_->cached.size(); }
     // Moves the first `count` DSA rows from row `base` on to row 0.
@@ -645,7 +643,7 @@ private:
             if (end) return end;
             s.tokens[0] = next;
             const bool alone = std::none_of(sessions_.begin(), sessions_.end(), [&](const Session& o) { return &o != &s && o.running && !o.cancelled && o.generating(); });
-            const int most = drafting_ ? batch_size(std::min(alone ? most_picks_ : PICKS, max_tokens - s.produced)) : 1;
+            const int most = drafting_ ? batch_size(std::min(alone ? most_picks_ : shared_picks_, max_tokens - s.produced)) : 1;
             s.picks = std::min(most, PICKS);
             if (s.picks > 1) {
                 double sure = 1;
@@ -666,7 +664,7 @@ private:
     // Undoes the last one or two drafts of session_'s part of the last call.
     void drop_drafts(int count) {
         session_->cached.resize(session_->cached.size() - count);
-        const char* before = count == 1 ? session_->before_draft : before_two_drafts_;
+        const char* before = count == 1 ? session_->before_draft : session_->before_two_drafts;
         HIP_CHECK(hipMemcpyAsync(session_->gdp_state, before, gdp_state_bytes_, hipMemcpyDeviceToDevice, trunk_.stream));
     }
     struct Lane;
@@ -912,9 +910,10 @@ private:
         return best_pick(picks_.get(), ARGMAX_GROUPS);
     }
     const bool profile_ = getenv("PROFILE_BLOCKS") != nullptr;
-    // DRAFTS=1 never drafts a second token. The others are the least probabilities, in percent, of the first draft to
+    // Most drafts per step of a chat that generates alone, and of each of two that share their steps. The others are the least probabilities, in percent, of the first draft to
     // try a second one, and of both together to use it.
     const int most_picks_ = 1 + std::clamp(env_int("DRAFTS", 2), 1, MAX_PICKS - 1);
+    const int shared_picks_ = 1 + std::clamp(env_int("DRAFTS_SHARED", 2), 1, MAX_PICKS - 1);
     const double second_draft_from_ = env_int("DRAFT_SECOND_FROM", 70) / 100.0, third_row_from_ = env_int("DRAFT_BOTH_FROM", 40) / 100.0;
     const char* const logits_out_ = getenv("LOGITS_OUT");
     const char* const dump_gdp_ = getenv("DUMP_GDP");
@@ -1303,7 +1302,7 @@ private:
         for (int first = 0, count; first < tokens; first += count) {
             count = linear_slice(tokens - first);
             const fitq::FitqDeviceLinear* last = nullptr;
-            if (count <= 4 && fan.size() <= size_t(fitq::K3_MAX_FAN)) {
+            if (count <= fitq::K3_SMALL_STEP && fan.size() <= size_t(fitq::K3_MAX_FAN)) {
                 FanCall call;
                 const fitq::FitqDeviceLinear& head = fan.begin()->dl;
                 bool shared = head.s_in_bits != nullptr;
@@ -1601,7 +1600,7 @@ private:
         auto queue = [](FullDevice& d, const char* name, hipStream_t stream, int rows, int cols) {
             return Queue{stream, {d.buffer(std::string(name) + "_rotated", rows), d.buffer(std::string(name) + "_partial", cols), rows, cols}};
         };
-        const int picks = (drafting_ ? PICKS : 1) * sessions_.size();
+        const int picks = (drafting_ ? MAX_PICKS : 1) * sessions_.size();
         for (int i = 0; i < 3; ++i) {
             FullDevice& d = *devices_[i];
             const int expert_rows = slice_products * MOE_INTERMEDIATE;
@@ -1678,12 +1677,11 @@ private:
         constexpr size_t GDP_STATE = (5120 + 15360 + 7680) * 4 + 40 * 64 * 128;
         const size_t gdp_state = std::count_if(blocks_.begin(), blocks_.end(), [](const Block& b) { return b.mixer == "gdp"; }) * GDP_STATE;
         gdp_state_bytes_ = gdp_state * sizeof(float);
-        // A generation step scores at most MAX_PICKS tokens at once. The states before
+        // A generation step scores at most MAX_PICKS tokens per chat. The states before
         // its drafts are in the rows behind them, which only prompts use.
-        const size_t step_scores = size_t(MAX_PICKS) * max_seq_;
+        const size_t step_scores = MAX_PICKS * sessions_.size() * max_seq_;
         scores_ = r0.buffer("scores", std::max(size_t(std::min(T, SCORE_TOKENS)) * max_seq_,
-                                               drafting_ ? step_scores + (sessions_.size() + 1) * gdp_state : 0));
-        if (drafting_) before_two_drafts_ = reinterpret_cast<char*>(scores_ + step_scores + sessions_.size() * gdp_state);
+                                               drafting_ ? step_scores + 2 * sessions_.size() * gdp_state : 0));
         topk_offsets_ = reinterpret_cast<uint16_t*>(r0.buffer("topk_offsets", (size_t(std::min(T, SCORE_TOKENS)) * max_seq_ + 1) / 2));
         topk_counts_ = reinterpret_cast<int*>(r0.buffer("topk_counts", std::min(T, SCORE_TOKENS) * (max_seq_ / TOPK_TILE + 1)));
         topk_histogram_ = reinterpret_cast<int*>(r0.buffer("topk_histogram", std::min(T, SCORE_TOKENS) * TOPK_BINS));
@@ -1721,6 +1719,7 @@ private:
             sessions_[i].index = i;
             sessions_[i].gdp_state = gdp_state_ + i * gdp_state_bytes_;
             if (drafting_) sessions_[i].before_draft = reinterpret_cast<char*>(scores_ + step_scores + i * gdp_state);
+            if (drafting_) sessions_[i].before_two_drafts = reinterpret_cast<char*>(scores_ + step_scores + (sessions_.size() + i) * gdp_state);
         }
         for (const Block& b : blocks_) {
             if (b.mixer == "dsa") {
@@ -2111,7 +2110,7 @@ private:
                 const ptrdiff_t checkpoint =
                     drafts && part.count > 1 ? reinterpret_cast<float*>(s.before_draft) - reinterpret_cast<float*>(s.gdp_state) : 0;
                 const ptrdiff_t earlier =
-                    drafts && part.count > 2 ? reinterpret_cast<float*>(before_two_drafts_) - reinterpret_cast<float*>(s.gdp_state) : 0;
+                    drafts && part.count > 2 ? reinterpret_cast<float*>(s.before_two_drafts) - reinterpret_cast<float*>(s.gdp_state) : 0;
                 nemochonk_gdp_drafts(stream, part.count, gq_ + row * 5120, gk_ + row * 15360, gv_ + row * 7680, decay_ + row * 40,
                                      beta_ + row * 120, gdp_gate_ + row * 2560, p.q_conv, p.k_conv, p.v_conv, p.a_log, p.dt_bias,
                                      p.o_norm, state.q_conv + own, state.k_conv + own, state.v_conv + own, state.recurrent + own,
@@ -2169,7 +2168,7 @@ private:
                 const ptrdiff_t checkpoint =
                     drafts && part.count > 1 ? reinterpret_cast<float*>(s.before_draft) - reinterpret_cast<float*>(s.gdp_state) : 0;
                 const ptrdiff_t earlier =
-                    drafts && part.count > 2 ? reinterpret_cast<float*>(before_two_drafts_) - reinterpret_cast<float*>(s.gdp_state) : 0;
+                    drafts && part.count > 2 ? reinterpret_cast<float*>(s.before_two_drafts) - reinterpret_cast<float*>(s.gdp_state) : 0;
                 nemochonk_gdp_drafts(stream, part.count, gq_ + row * 5120, gk_ + row * 15360, gv_ + row * 7680, decay_ + row * 40,
                                      beta_ + row * 120, gdp_gate_ + row * 2560, p.q_conv, p.k_conv, p.v_conv, p.a_log, p.dt_bias,
                                      p.o_norm, state.q_conv + own, state.k_conv + own, state.v_conv + own, state.recurrent + own,

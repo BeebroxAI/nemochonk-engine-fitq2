@@ -966,7 +966,10 @@ static void launch_gemv(const FitqDeviceLinear& dl, const FitqDeviceActA8& act, 
     if (T == 1) launch_gemv<1>(dl, act, grid, y, partial, stream);
     else if (T == 2) launch_gemv<2>(dl, act, grid, y, partial, stream);
     else if (T == 3) launch_gemv<3>(dl, act, grid, y, partial, stream);
-    else launch_gemv<4>(dl, act, grid, y, partial, stream);
+    else if (T == 4) launch_gemv<4>(dl, act, grid, y, partial, stream);
+    else if (T == 5) launch_gemv<5>(dl, act, grid, y, partial, stream);
+    else launch_gemv<6>(dl, act, grid, y, partial, stream);
+    static_assert(K3_SMALL_STEP == 6);
 }
 
 static int launch_common(const FitqDeviceLinear* dl, int use_a8, FitqDeviceActA8 act_a8,
@@ -981,7 +984,7 @@ static int launch_common(const FitqDeviceLinear* dl, int use_a8, FitqDeviceActA8
     const float* sums = y_out;  // what the output rotation reads
     int splits = 1;
     if (use_a8 && fast && (dl->K >> 7) <= 256) {
-        if (T <= 4) {  // Two chats with drafts take steps of 3 and 4 tokens.
+        if (T <= K3_SMALL_STEP) {
             const int ks = gemv_splits(*dl);
             float* ks_buf = lookup_ks_ws(stream);
             if (ks > 1 && !ks_buf) return -23;  // caller must pre-bind ks_ws during loading via fitq_ks_ws_bind
@@ -1052,7 +1055,7 @@ extern "C" int fitq_linear_launch_activated(const FitqDeviceLinear* dl, FitqDevi
 }
 
 extern "C" int fitq_linear_launch_fan(const FitqDeviceLinear* const* dls, float* const* ys, int n, FitqDeviceActA8 act_a8, int T, hipStream_t stream) {
-    if (n < 2 || n > K3_MAX_FAN || T < 1 || T > 4) return 1;
+    if (n < 2 || n > K3_MAX_FAN || T < 1 || T > K3_SMALL_STEP) return 1;
     for (int i = 0; i < n; ++i) {
         const FitqDeviceLinear& dl = *dls[i];
         if (dl.rot_out != 128 || dl.N % 128 || dl.K != dls[0]->K || dl.K % 128 || (dl.K >> 7) > 256 || dl.code_id < 0 || dl.code_id > 2 || !dl.streams || !dl.s_row) return 1;
