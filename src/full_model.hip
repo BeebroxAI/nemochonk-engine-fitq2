@@ -1116,11 +1116,13 @@ private:
         return wso;
     }
 
+    // Matrices that share the input of a slice; launched reports whether one call ran all of them.
+    struct FanCall { const fitq::FitqDeviceLinear* dls[fitq::K3_MAX_FAN]; float* ys[fitq::K3_MAX_FAN]; int n = 0; bool launched = false; };
     // Executes ONE linear slice (count <= linear_slice() and <= t_slice) on device dev stream stream.
     // y_out points to the destination slice start; when y_bf16 false, writes float32 directly into y_out.
     // reuse_input: the previous slice on this stream left the same input, rotated with the same signs, in the workspace.
     void fitq_linear_slice_exec(const fitq::FitqDeviceLinear& dl, int count, const float* x, void* y_out,
-                                bool y_bf16, int dev, bool activated, hipStream_t stream, bool is_head = false, bool reuse_input = false) {
+                                bool y_bf16, int dev, bool activated, hipStream_t stream, bool is_head = false, bool reuse_input = false, FanCall* fan = nullptr) {
         if (tokens_bad_check(count, dl)) throw std::runtime_error("bad FITQ2 slice dims/tokens");
         uint8_t* ws_base = fitq_ws_base(dev);
         if (!ws_base) throw std::runtime_error("missing FITQ2 workspace on device " + std::to_string(dev));
@@ -1158,9 +1160,18 @@ private:
             fitq::launch_a8_quant_128(x_rot, count, dl.K, q8, sx, cb8, stream);
         }
         fitq::FitqDeviceLinear dl_local = dl;
-        int rc = fitq::fitq_linear_launch(&dl_local, 1, fitq::FitqDeviceActA8{q8, sx, cb8}, nullptr, count, y_f32, 0, stream);
+        const fitq::FitqDeviceActA8 act{q8, sx, cb8};
+        if (fan) {  // the caller checked that all of them take this input
+            const int rc_fan = fitq::fitq_linear_launch_fan(fan->dls, fan->ys, fan->n, act, count, stream);
+            if (rc_fan < 0) throw std::runtime_error("fitq_linear_launch_fan failed rc=" + std::to_string(rc_fan));
+            fan->launched = rc_fan == 0;
+            if (fan->launched) return;
+        }
+        const bool fused = activated && dl.rot_out == 128;
+        int rc = fused ? fitq::fitq_linear_launch_activated(&dl_local, act, count, y_f32, stream)
+                       : fitq::fitq_linear_launch(&dl_local, 1, act, nullptr, count, y_f32, 0, stream);
         if (rc != 0) throw std::runtime_error("fitq_linear_launch failed rc=" + std::to_string(rc));
-        if (activated) {
+        if (activated && !fused) {
             size_t n = size_t(count) * size_t(dl.N);
             k5_activated_inplace<<<unsigned((n + 255) / 256), 256, 0, stream>>>(y_f32, n);
         }
@@ -1207,7 +1218,23 @@ private:
         for (int first = 0, count; first < tokens; first += count) {
             count = linear_slice(tokens - first);
             const fitq::FitqDeviceLinear* last = nullptr;
+            if (count <= 4 && fan.size() <= size_t(fitq::K3_MAX_FAN)) {
+                FanCall call;
+                const fitq::FitqDeviceLinear& head = fan.begin()->dl;
+                bool shared = head.s_in_bits != nullptr;
+                for (const FitqFan& f : fan) {
+                    shared = shared && f.dl.s_in_bits == head.s_in_bits && f.dl.K == head.K && f.dl.rot_in == head.rot_in;
+                    call.dls[call.n] = &f.dl;
+                    call.ys[call.n++] = f.y + size_t(first) * f.dl.N;
+                }
+                if (shared) {
+                    fitq_linear_slice_exec(head, count, x + size_t(first) * head.K, call.ys[0], false, 0, false, stream, false, false, &call);
+                    if (call.launched) continue;
+                    last = &head;  // its input is in the workspace and its own launch is done
+                }
+            }
             for (const FitqFan& f : fan) {
+                if (&f.dl == last) continue;
                 const bool reuse = last && f.dl.s_in_bits && f.dl.s_in_bits == last->s_in_bits && f.dl.K == last->K && f.dl.rot_in == last->rot_in;
                 fitq_linear_slice_exec(f.dl, count, x + size_t(first) * f.dl.K, f.y + size_t(first) * f.dl.N, false, 0, false, stream, false, reuse);
                 last = &f.dl;

@@ -336,23 +336,22 @@ inline K5WsOffsets compute_k5_ws_offsets(uint64_t max_nonexp_K, uint64_t max_bf1
     o.exp_end = c;
     if (max_nonexp_K > 0) {
         // K3 linear slot 0 (router / main stream):
-        o.x_rot = take(T_slice * max_nonexp_K * 4ull);
+        // Partial sums share the rotated input's space: that is read for the last time before the multiplication, on the same stream.
+        o.x_rot = o.ks_ws = take(std::max<uint64_t>(T_slice * max_nonexp_K * 4ull, k3_ks_ws_alloc_bytes()));
         o.q8 = take(T_slice * max_nonexp_K * 1ull);
         o.sx = take(T_slice * (max_nonexp_K / 128ull) * 4ull);
         o.cb8 = take(T_slice * (max_nonexp_K / 128ull) * 4ull);
         o.sin_f32 = take(max_nonexp_K * 4ull);
         o.y_f32 = max_bf16_N > 0 ? take(T_slice * max_bf16_N * 4ull) : 0;
         o.y_bf16 = max_bf16_N > 0 ? take(T_slice * max_bf16_N * 2ull) : 0;
-        o.ks_ws = take(k3_ks_ws_bytes());
         // K3 linear slot 1 (head stream): completely disjoint activation, output, and ks_ws scratch:
-        o.hx_rot = take(T_slice * max_nonexp_K * 4ull);
+        o.hx_rot = o.hks_ws = take(std::max<uint64_t>(T_slice * max_nonexp_K * 4ull, k3_ks_ws_alloc_bytes()));
         o.hq8 = take(T_slice * max_nonexp_K * 1ull);
         o.hsx = take(T_slice * (max_nonexp_K / 128ull) * 4ull);
         o.hcb8 = take(T_slice * (max_nonexp_K / 128ull) * 4ull);
         o.hsin = take(max_nonexp_K * 4ull);
         o.hy_f32 = max_bf16_N > 0 ? take(T_slice * max_bf16_N * 4ull) : 0;
         o.hy_bf16 = max_bf16_N > 0 ? take(T_slice * max_bf16_N * 2ull) : 0;
-        o.hks_ws = take(k3_ks_ws_bytes());
     }
     o.main_slab_used = c;
 

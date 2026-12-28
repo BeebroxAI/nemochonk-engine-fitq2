@@ -13,10 +13,10 @@ Tokens per second on that machine, 27 and 28 December 2026:
 | Prompt of about 1,024 tokens | 766 | 649 |
 | Prompt of about 4,096 tokens | 979 | 785 |
 | Prompt of about 8,192 tokens | 914 | 793 |
-| Document of 17,770 tokens, repeated until the GPUs are warm | 913 | 1,007 |
-| Prompt of 32,768 filler words, repeated until the GPUs are warm | 1,141 | 1,172 |
-| One chat | 58.8 | 57.7 |
-| Two chats together | 76.3 | 77.3 |
+| Document of 17,770 tokens, repeated until the GPUs are warm | 913 | 1,009 |
+| Prompt of 32,768 filler words, repeated until the GPUs are warm | 1,141 | 1,179 |
+| One chat | 58.8 | 58.5 |
+| Two chats together | 76.3 | 76.9 |
 
 The first four rows are medians of three prompts and come from an earlier version of this fork. The two warm prompt rows are means of three runs with
 this version. Both engines used `PREFILL_LANES=3` there; EXL3 ran with 786,432 positions instead of 1,048,576, because the third chunk does not fit safely

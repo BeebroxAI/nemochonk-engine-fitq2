@@ -11,6 +11,7 @@
 #endif
 
 #include <hip/hip_runtime.h>
+#include <hip/hip_bf16.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -842,28 +843,25 @@ extern "C" void fitq_ks_ws_unbind_all() {
     for (int d = 0; d < 8; ++d) { g_ks_ws_cnt[d] = 0; for (int i = 0; i < 8; ++i) { g_ks_ws_ptrs[d][i] = nullptr; g_ks_ws_tags[d][i] = 0; } }
 }
 
-// Adds up the partial results of `splits` launches (one split: src is y itself) and rotates the sum.
-__global__ __launch_bounds__(256) void k_out_hadamard128_warp(const float* src, int splits, float* y, int N, const float* __restrict__ s_out_pm1,
-                                                             const uint8_t* __restrict__ s_out_bits, int nblocks) {
-    const int bid = blockIdx.x * 8 + (threadIdx.x >> 5);
-    if (bid >= nblocks) return;
-    const int lane = threadIdx.x & 31;
-    const int nb = N >> 7;
-    const int tok = bid / nb;
-    const int grp = bid % nb;
+__device__ __forceinline__ float round_bf16(float x) { return __uint_as_float(uint32_t(__bfloat16_as_ushort(__float2bfloat16(x))) << 16); }
+// One wave: adds up the partial results of `splits` launches (one split: src is y itself), rotates 128 columns of a token
+// and applies the signs, then the activation if asked for.
+__device__ __forceinline__ void rotate_output(const float* src, int splits, size_t plane, float* y, int N, const float* s_out_pm1,
+                                              const uint8_t* s_out_bits, int block, int lane, bool activated) {
+    const int nb = N >> 7, tok = block / nb, grp = block % nb;
     const size_t base = size_t(tok) * N + size_t(grp) * 128;
     float r[4];
     #pragma unroll
     for (int i = 0; i < 4; ++i) r[i] = src[base + size_t(i) * 32 + lane];
     for (int k = 1; k < splits; ++k)
         #pragma unroll
-        for (int i = 0; i < 4; ++i) r[i] += src[size_t(k) * nblocks * 128 + base + size_t(i) * 32 + lane];
+        for (int i = 0; i < 4; ++i) r[i] += src[size_t(k) * plane + base + size_t(i) * 32 + lane];
     #pragma unroll
     for (int w = 1; w < 32; w <<= 1) {
-        bool low = (lane & w) == 0;
+        const bool low = (lane & w) == 0;
         #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            float p = __shfl_xor_sync(0xFFFFFFFFFFFFFFFFull, r[i], w);
+            const float p = __shfl_xor_sync(0xFFFFFFFFFFFFFFFFull, r[i], w);
             r[i] = low ? (r[i] + p) : (p - r[i]);
         }
     }
@@ -877,11 +875,30 @@ __global__ __launch_bounds__(256) void k_out_hadamard128_warp(const float* src, 
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         r[i] = r[i] / sqrtf(128.0f);
-        size_t ri = size_t(grp) * 128 + size_t(i) * 32 + lane;
-        if (s_out_bits) { uint8_t bb = s_out_bits[ri >> 3]; if ((bb >> (ri & 7)) & 1u) r[i] = -r[i]; }
+        const size_t ri = size_t(grp) * 128 + size_t(i) * 32 + lane;
+        if (s_out_bits) { if ((s_out_bits[ri >> 3] >> (ri & 7)) & 1u) r[i] = -r[i]; }
         else if (s_out_pm1) r[i] *= s_out_pm1[ri];
+        if (activated) {
+            const float c = fmaxf(round_bf16(16.0f * tanhf(round_bf16(r[i]) / 16.0f)), 0.0f);
+            r[i] = round_bf16(c * c);
+        }
         y[base + size_t(i) * 32 + lane] = r[i];
     }
+}
+__global__ __launch_bounds__(256) void k_out_hadamard128_warp(const float* src, int splits, float* y, int N, const float* s_out_pm1,
+                                                             const uint8_t* s_out_bits, int nblocks, bool activated) {
+    const int block = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (block < nblocks) rotate_output(src, splits, size_t(nblocks) * 128, y, N, s_out_pm1, s_out_bits, block, threadIdx.x & 31, activated);
+}
+struct OutputFan {
+    struct Part { const float* src; float* y; const float* s_out_pm1; const uint8_t* s_out_bits; int splits, N, blocks; } part[K3_MAX_FAN];
+};
+__global__ __launch_bounds__(256) void k_out_hadamard128_fan(OutputFan fan, int n) {
+    int block = blockIdx.x * 8 + (threadIdx.x >> 5), i = 0;
+    while (i < n && block >= fan.part[i].blocks) block -= fan.part[i++].blocks;
+    if (i == n) return;
+    const OutputFan::Part p = fan.part[i];
+    rotate_output(p.src, p.splits, size_t(p.blocks) * 128, p.y, p.N, p.s_out_pm1, p.s_out_bits, block, threadIdx.x & 31, false);
 }
 
 template <int NT>
@@ -936,9 +953,25 @@ static bool prefers_direct() {
     return hipGetDevice(&d) == hipSuccess && d < int(gfx12.size()) && gfx12[d];
 }
 
+// How many launches share the input columns of a small step. Their partial sums stay within k3_ks_ws_bytes() per matrix.
+static int gemv_splits(const FitqDeviceLinear& dl, int T) {
+    const int blocks = (dl.N + 255) / 256;
+    int ks = 1;
+    while (ks < 16 && blocks * ks < 128) ks <<= 1;
+    while (ks > 1 && size_t(dl.N) * T * ks * sizeof(float) > k3_ks_ws_bytes()) ks >>= 1;
+    return ks;
+}
+static void launch_gemv(const FitqDeviceLinear& dl, const FitqDeviceActA8& act, int T, int splits, float* y, float* partial, hipStream_t stream) {
+    const dim3 grid{unsigned((dl.N + 255) / 256), unsigned(splits)};
+    if (T == 1) launch_gemv<1>(dl, act, grid, y, partial, stream);
+    else if (T == 2) launch_gemv<2>(dl, act, grid, y, partial, stream);
+    else if (T == 3) launch_gemv<3>(dl, act, grid, y, partial, stream);
+    else launch_gemv<4>(dl, act, grid, y, partial, stream);
+}
+
 static int launch_common(const FitqDeviceLinear* dl, int use_a8, FitqDeviceActA8 act_a8,
                          const float* x_f32_rot, int T, float* y_out, int sync_after,
-                         hipStream_t stream, bool fast) {
+                         hipStream_t stream, bool fast, bool activated = false) {
     RingParams rp;
     const CodeSpec* cs = code_spec_by_id(dl->code_id);
     rp.W = cs->W; rp.V = cs->V; rp.L = cs->L; rp.kS_c = cs->kS_c;
@@ -949,18 +982,10 @@ static int launch_common(const FitqDeviceLinear* dl, int use_a8, FitqDeviceActA8
     int splits = 1;
     if (use_a8 && fast && (dl->K >> 7) <= 256) {
         if (T <= 4) {  // Two chats with drafts take steps of 3 and 4 tokens.
-            const int nb_blocks = (dl->N + 255) / 256;
-            int ks = 1;
-            while (ks < 16 && nb_blocks * ks < 128) ks <<= 1;
-            // The partial sums of all splits must fit the bound workspace.
-            while (ks > 1 && size_t(dl->N) * T * ks * sizeof(float) > k3_ks_ws_bytes()) ks >>= 1;
-            dim3 grid{unsigned(nb_blocks), unsigned(ks)};
+            const int ks = gemv_splits(*dl, T);
             float* ks_buf = lookup_ks_ws(stream);
             if (ks > 1 && !ks_buf) return -23;  // caller must pre-bind ks_ws during loading via fitq_ks_ws_bind
-            if (T == 1) launch_gemv<1>(*dl, act_a8, grid, y_out, ks_buf, stream);
-            else if (T == 2) launch_gemv<2>(*dl, act_a8, grid, y_out, ks_buf, stream);
-            else if (T == 3) launch_gemv<3>(*dl, act_a8, grid, y_out, ks_buf, stream);
-            else launch_gemv<4>(*dl, act_a8, grid, y_out, ks_buf, stream);
+            launch_gemv(*dl, act_a8, T, ks, y_out, ks_buf, stream);
             hipError_t st0 = hipGetLastError();
             if (st0 != hipSuccess) return -10;
             if (ks > 1 && dl->rot_out == 128) {
@@ -996,7 +1021,7 @@ static int launch_common(const FitqDeviceLinear* dl, int use_a8, FitqDeviceActA8
     if (st != hipSuccess) return -10;
     if (dl->rot_out == 128) {
         int nblocks = T * (dl->N / 128);
-        k_out_hadamard128_warp<<<dim3(unsigned((nblocks + 7) / 8)), 256, 0, stream>>>(sums, splits, y_out, dl->N, dl->s_out_pm1, dl->s_out_bits, nblocks);
+        k_out_hadamard128_warp<<<dim3(unsigned((nblocks + 7) / 8)), 256, 0, stream>>>(sums, splits, y_out, dl->N, dl->s_out_pm1, dl->s_out_bits, nblocks, activated);
         st = hipGetLastError();
         if (st != hipSuccess) return -11;
     }
@@ -1016,6 +1041,36 @@ extern "C" int fitq_linear_launch(const FitqDeviceLinear* dl, int use_a8, FitqDe
     if (dl->code_id < 0 || dl->code_id > 2) return -3;
     if (dl->rot_out > 1 && (dl->rot_out != 128 || (dl->N % 128) != 0)) return -4;
     return launch_common(dl, use_a8, act_a8, x_f32_rot, T, y_out, sync_after, stream, true);
+}
+
+extern "C" int fitq_linear_launch_activated(const FitqDeviceLinear* dl, FitqDeviceActA8 act_a8, int T, float* y_out, hipStream_t stream) {
+    if (!dl || !dl->streams || !dl->s_row || !y_out || T <= 0) return -1;
+    if (dl->N <= 0 || (dl->N % 128) != 0 || dl->K <= 0 || (dl->K % 128) != 0) return -2;
+    if (dl->code_id < 0 || dl->code_id > 2) return -3;
+    if (dl->rot_out != 128) return -4;
+    return launch_common(dl, 1, act_a8, nullptr, T, y_out, 0, stream, true, true);
+}
+
+extern "C" int fitq_linear_launch_fan(const FitqDeviceLinear* const* dls, float* const* ys, int n, FitqDeviceActA8 act_a8, int T, hipStream_t stream) {
+    if (n < 2 || n > K3_MAX_FAN || T < 1 || T > 4) return 1;
+    for (int i = 0; i < n; ++i) {
+        const FitqDeviceLinear& dl = *dls[i];
+        if (dl.rot_out != 128 || dl.N % 128 || dl.K != dls[0]->K || dl.K % 128 || (dl.K >> 7) > 256 || dl.code_id < 0 || dl.code_id > 2 || !dl.streams || !dl.s_row) return 1;
+    }
+    float* partial = lookup_ks_ws(stream);
+    if (!partial) return -23;
+    OutputFan fan{};
+    int blocks = 0;
+    for (int i = 0; i < n; ++i) {
+        const FitqDeviceLinear& dl = *dls[i];
+        const int splits = gemv_splits(dl, T);
+        launch_gemv(dl, act_a8, T, splits, ys[i], partial, stream);
+        fan.part[i] = {splits > 1 ? partial : ys[i], ys[i], dl.s_out_pm1, dl.s_out_bits, splits, dl.N, T * (dl.N / 128)};
+        blocks += fan.part[i].blocks;
+        if (splits > 1) partial += size_t(dl.N) * T * splits;
+    }
+    k_out_hadamard128_fan<<<unsigned((blocks + 7) / 8), 256, 0, stream>>>(fan, n);
+    return hipGetLastError() == hipSuccess ? 0 : -10;
 }
 
 // Reference (original slow kernel) for verification only.

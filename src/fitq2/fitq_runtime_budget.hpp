@@ -64,6 +64,9 @@ inline uint64_t ws_b_al256(uint64_t x) { return (x + 255ull) & ~255ull; }
 // K3 GEMV K-split partial buffer: worst case ks*nb_blocks <= 240 (loop `ks<16 && nb_blocks*ks<128`), so
 // ks*N*T <= 240*256*2 = 122,880 floats = 491,520 B for T<=2; allocate 512 KiB per stream slot.
 inline uint64_t k3_ks_ws_bytes() { return 524288ull; }
+// Matrices of one input run as a fan and keep their partial sums side by side.
+constexpr int K3_MAX_FAN = 4;
+inline uint64_t k3_ks_ws_alloc_bytes() { return K3_MAX_FAN * k3_ks_ws_bytes(); }
 
 struct K5ExpSubOffsets {
     uint64_t xrot_gu, q8_gu, sx_gu, cb8_gu, ygu, act, xrot_dn, q8_dn, sx_dn, cb8_dn, ydn_pre, bytes;

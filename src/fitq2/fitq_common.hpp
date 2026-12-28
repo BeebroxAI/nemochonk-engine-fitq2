@@ -159,7 +159,12 @@ struct FitqDeviceActA8 {
 // Returns 0 on success, nonzero on invalid args/launch config error (does NOT call hipDeviceSynchronize internally unless flag set).
 extern "C" int fitq_linear_launch(const FitqDeviceLinear* dl, int use_a8, FitqDeviceActA8 act_a8,
                                   const float* x_f32_rot, int T, float* y_out, int sync_after, hipStream_t stream);
-// pre-bind K3 GEMV K-split partial buffer (preallocated during loading) for (dev, stream).
+// Like fitq_linear_launch with A8 inputs, followed by the engine's squared, clamped activation in BF16 steps.
+extern "C" int fitq_linear_launch_activated(const FitqDeviceLinear* dl, FitqDeviceActA8 act_a8, int T, float* y_out, hipStream_t stream);
+// Up to four matrices of one rotated input for steps of up to 4 tokens, with one output rotation for all of them.
+// The bound workspace must hold k3_ks_ws_alloc_bytes(). Returns 1, without launching anything, if the fan does not qualify.
+extern "C" int fitq_linear_launch_fan(const FitqDeviceLinear* const* dls, float* const* ys, int n, FitqDeviceActA8 act_a8, int T, hipStream_t stream);
+// Pre-bind the buffer for the partial sums of small steps (preallocated during loading) for (dev, stream).
 // Rejects sharing the same ks_ws pointer across two different streams on the same device (returns -2).
 extern "C" int fitq_ks_ws_bind(int dev, hipStream_t stream, void* ks_ws_ptr);
 extern "C" void fitq_ks_ws_unbind_all();
