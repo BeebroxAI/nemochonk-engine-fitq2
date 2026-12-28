@@ -655,9 +655,14 @@ __global__ __launch_bounds__(256) void k_fitq_a8_direct(FitqDeviceLinear dl, Fit
     const bool live = nt < nt_n;
     const int tok0 = first + blockIdx.y * GROUPS * 16;
     const RingStep s0 = ring_step<CID>(row * 4 + ((lane & 16) >> 3)), s1 = ring_step<CID>(row * 4 + ((lane & 16) >> 3) + 1);
-    const int8_t* in[GROUPS];
+    // 32-bit offsets: a 64-bit address per group and per scale would not leave enough registers for 8 groups.
+    // Each lane holds the scale of result lane % 8; a DPP8 broadcast hands it to the other lanes.
+    uint32_t in[GROUPS], sx_at[GROUPS];
     #pragma unroll
-    for (int g = 0; g < GROUPS; ++g) in[g] = act.q8 + size_t(min(tok0 + g * 16 + row, T_total - 1)) * dl.K;
+    for (int g = 0; g < GROUPS; ++g) {
+        in[g] = uint32_t(min(tok0 + g * 16 + row, T_total - 1)) * uint32_t(dl.K);
+        sx_at[g] = uint32_t(min(tok0 + g * 16 + wmma_c_off(lane, lane & 7), T_total - 1)) * uint32_t(nb);
+    }
     float f[GROUPS][8];
     #pragma unroll
     for (int g = 0; g < GROUPS; ++g)
@@ -678,13 +683,20 @@ __global__ __launch_bounds__(256) void k_fitq_a8_direct(FitqDeviceLinear dl, Fit
             const uint32_t au[4] = {up ? o0 : w0, up ? o1 : w1, up ? w0 : o0, up ? w1 : o1};
 #endif
             #pragma unroll
-            for (int g = 0; g < GROUPS; ++g) c[g] = wmma_iu8_acc(c[g], au, in[g] + (b * 8 + u) * 16);
+            for (int g = 0; g < GROUPS; ++g) c[g] = wmma_iu8_acc(c[g], au, act.q8 + (b * 8 + u) * 16 + in[g]);
         }
         #pragma unroll
-        for (int g = 0; g < GROUPS; ++g)
-            #pragma unroll
-            for (int i = 0; i < 8; ++i)
-                f[g][i] += act.sx[size_t(min(tok0 + g * 16 + wmma_c_off(lane, i), T_total - 1)) * nb + b] * float(c[g][i]);
+        for (int g = 0; g < GROUPS; ++g) {
+            const uint32_t scales = __builtin_bit_cast(uint32_t, act.sx[size_t(b) + sx_at[g]]);
+            f[g][0] += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp8(scales, 0 * 011111111)) * float(c[g][0]);
+            f[g][1] += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp8(scales, 1 * 011111111)) * float(c[g][1]);
+            f[g][2] += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp8(scales, 2 * 011111111)) * float(c[g][2]);
+            f[g][3] += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp8(scales, 3 * 011111111)) * float(c[g][3]);
+            f[g][4] += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp8(scales, 4 * 011111111)) * float(c[g][4]);
+            f[g][5] += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp8(scales, 5 * 011111111)) * float(c[g][5]);
+            f[g][6] += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp8(scales, 6 * 011111111)) * float(c[g][6]);
+            f[g][7] += __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp8(scales, 7 * 011111111)) * float(c[g][7]);
+        }
     }
     const float scale = live ? dl.unit * dl.s_row[nt * 16 + row] : 0.f;
     #pragma unroll
@@ -798,13 +810,14 @@ static void launch_direct(const FitqDeviceLinear& dl, const FitqDeviceActA8& act
 }
 // Whole chunks of the largest size, then the smallest size that holds the rest.
 static void launch_direct(const FitqDeviceLinear& dl, const FitqDeviceActA8& act, int T, float* y, hipStream_t stream) {
-    constexpr int MAX = 4;  // 8 groups need more registers than there are
+    constexpr int MAX = 8;
     const int full = T / (16 * MAX), first = full * 16 * MAX, rest = T - first;
     if (full) launch_direct<MAX>(dl, act, 0, full, T, y, stream);
     if (!rest) return;
     if (rest <= 16) launch_direct<1>(dl, act, first, 1, T, y, stream);
     else if (rest <= 32) launch_direct<2>(dl, act, first, 1, T, y, stream);
-    else launch_direct<4>(dl, act, first, 1, T, y, stream);
+    else if (rest <= 64) launch_direct<4>(dl, act, first, 1, T, y, stream);
+    else launch_direct<8>(dl, act, first, 1, T, y, stream);
 }
 
 // Measured: on the R9700 (gfx12) the direct kernel takes half the time of the shared decode, on Strix Halo twice as long.

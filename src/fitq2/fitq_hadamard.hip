@@ -1,6 +1,7 @@
 // K2 GPU translation unit: block Hadamard with input signs + A8 block-128 quant kernels.
 // Cross-compiled to objects for gfx1201 and gfx1151; never executed on GPU in Phase 0 host tests.
 #include "fitq_common.hpp"
+#include "fitq_a8_quant.hpp"
 
 #include <hip/hip_runtime.h>
 #include <cmath>
@@ -120,23 +121,19 @@ __global__ __launch_bounds__(256) void k_fitq_in_a8_fused(const float* __restric
     float pk = fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3)));
     #pragma unroll
     for (int s = 16; s >= 1; s >>= 1) pk = fmaxf(pk, __shfl_xor_sync(0xFFFFFFFFFFFFFFFFull, pk, s));
-    double sc = (pk > 0.0f) ? (double(pk) / 32512.0) : 1.0;
+    const float scale = 127.0f / pk;
     float vs[4] = {v0, v1, v2, v3};
     int qsum = 0;
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        double qd = rint(double(vs[i]) / sc);
-        int q16 = (int)qd;
-        if (q16 > 32512) q16 = 32512;
-        if (q16 < -32512) q16 = -32512;
-        int q8v = (q16 + 128) >> 8;
+        int q8v = a8_code(vs[i], pk, scale);
         q8_out[idx + 32 * i] = (int8_t)q8v;
         qsum += q8v;
     }
     #pragma unroll
     for (int s = 16; s >= 1; s >>= 1) qsum += __shfl_xor_sync(0xFFFFFFFFFFFFFFFFull, qsum, s);
     if (lane == 0) {
-        float sx = float(sc * 256.0);
+        float sx = float(a8_scale(pk) * 256.0);
         sx_out[row * nb + g] = sx;
         if (cb8_out) cb8_out[row * nb + g] = sx * float(qsum);
     }

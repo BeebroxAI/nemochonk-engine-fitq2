@@ -3,6 +3,7 @@
 // Workspace buffers use fixed strides (latent 1536, intermediate capacity 8192) so variable M_l is handled cleanly.
 #include "fitq_common.hpp"
 #include "fitq_ring_core.hpp"
+#include "fitq_a8_quant.hpp"
 #include "fitq_runtime_budget.hpp"
 
 #include <hip/hip_runtime.h>
@@ -193,11 +194,7 @@ __global__ __launch_bounds__(128) void k_exp_rot_a8(const float* __restrict__ x_
     if ((tid & 31) == 0) warp_pk[wid] = pm;
     __syncthreads();
     const float peak_all = fmaxf(fmaxf(warp_pk[0], warp_pk[1]), fmaxf(warp_pk[2], warp_pk[3]));
-    double sc = peak_all > 0.0f ? (double(peak_all) / 32512.0) : 1.0;
-    int q16 = (int)rint(double(vr) / sc);
-    if (q16 > 32512) q16 = 32512;
-    if (q16 < -32512) q16 = -32512;
-    int q8v = (q16 + 128) >> 8;
+    int q8v = a8_code(vr, peak_all, 127.0f / peak_all);
     q8[size_t(p) * out_stride + size_t(g) * 128 + tid] = (int8_t)q8v;
     int qs = q8v;
     #pragma unroll
@@ -207,7 +204,7 @@ __global__ __launch_bounds__(128) void k_exp_rot_a8(const float* __restrict__ x_
     __syncthreads();
     if (tid == 0) {
         int qtot = warp_qs[0] + warp_qs[1] + warp_qs[2] + warp_qs[3];
-        float sxf = float(sc * 256.0);
+        float sxf = float(a8_scale(peak_all) * 256.0);
         sx[size_t(p) * (out_stride / 128) + g] = sxf;
         cb8[size_t(p) * (out_stride / 128) + g] = sxf * float(qtot);
     }
@@ -362,11 +359,7 @@ __global__ __launch_bounds__(128) void k_exp_had_act_rot_a8(const float* __restr
     if ((tid & 31) == 0) warp_pk[wid] = pm;
     __syncthreads();
     const float peak_all = fmaxf(fmaxf(warp_pk[0], warp_pk[1]), fmaxf(warp_pk[2], warp_pk[3]));
-    double sc = peak_all > 0.0f ? (double(peak_all) / 32512.0) : 1.0;
-    int q16 = (int)rint(double(vr) / sc);
-    if (q16 > 32512) q16 = 32512;
-    if (q16 < -32512) q16 = -32512;
-    int q8v = (q16 + 128) >> 8;
+    int q8v = a8_code(vr, peak_all, 127.0f / peak_all);
     q8[size_t(p) * out_stride + size_t(g) * 128 + tid] = (int8_t)q8v;
     int qs = q8v;
     #pragma unroll
@@ -376,7 +369,7 @@ __global__ __launch_bounds__(128) void k_exp_had_act_rot_a8(const float* __restr
     __syncthreads();
     if (tid == 0) {
         int qtot = warp_qs[0] + warp_qs[1] + warp_qs[2] + warp_qs[3];
-        float sxf = float(sc * 256.0);
+        float sxf = float(a8_scale(peak_all) * 256.0);
         sx[size_t(p) * (out_stride / 128) + g] = sxf;
         cb8[size_t(p) * (out_stride / 128) + g] = sxf * float(qtot);
     }
@@ -434,31 +427,24 @@ struct K4FqLane {
     }
 };
 
-__device__ __attribute__((noinline)) void k4_out_had_epilogue_noinline(const FitqDeviceLinear& dl, const float* sh_h,
-                                                                      float* y_final, int yf_stride, int p, int bx, int tid) {
-    float hsum = 0.0f;
+// Output rotation, signs and store of one 128-row block by one warp; h[j*32 + lane] is the block. Writes bf16 rows if
+// y_bf16 is set, else floats. The grouped and ungrouped paths share it, so their results stay bitwise equal.
+__device__ __attribute__((noinline)) void k4_out_epilogue_warp(const FitqDeviceLinear& dl, const float* h, float* y_f32, int yf_stride,
+                                                               uint16_t* y_bf16, const int* d_slot_map, int orig_p, int bx, int lane) {
+    float r[4];
     #pragma unroll
-    for (int j = 0; j < 128; ++j) hsum += ((__builtin_popcount(tid & j) & 1) ? -sh_h[j] : sh_h[j]);
-    float vo = hsum / sqrtf(128.0f);
-    const size_t ri = size_t(bx) * 128 + size_t(tid);
-    if (dl.s_out_bits) { uint8_t sb = dl.s_out_bits[ri >> 3]; if ((sb >> (tid & 7)) & 1u) vo = -vo; }
-    else if (dl.s_out_pm1) vo *= dl.s_out_pm1[ri];
-    y_final[size_t(p) * size_t(yf_stride) + ri] = vo;
-}
-
-// Bitwise-identical epilogue values converted directly to bf16 (same vo float as k4_out_had_epilogue_noinline, then same __float2bfloat16
-// rounding used by k5_scatter_f32_to_bf16) so grouped path can scatter straight to engine bf16 outputs without an exp_yf32 staging buffer.
-__device__ __attribute__((noinline)) void k4_out_had_epilogue_bf16_noinline(const FitqDeviceLinear& dl, const float* sh_h,
-                                                                          uint16_t* y_bf16, const int* d_slot_map, int orig_p, int bx, int tid) {
-    float hsum = 0.0f;
+    for (int j = 0; j < 4; ++j) r[j] = h[j * 32 + lane];
+    k4_fwht128_warp_exact(r, lane);
+    const size_t row = y_bf16 ? size_t(d_slot_map[orig_p]) * EXP_LAT : size_t(orig_p) * size_t(yf_stride);
     #pragma unroll
-    for (int j = 0; j < 128; ++j) hsum += ((__builtin_popcount(tid & j) & 1) ? -sh_h[j] : sh_h[j]);
-    float vo = hsum / sqrtf(128.0f);
-    const size_t ri = size_t(bx) * 128 + size_t(tid);
-    if (dl.s_out_bits) { uint8_t sb = dl.s_out_bits[ri >> 3]; if ((sb >> (tid & 7)) & 1u) vo = -vo; }
-    else if (dl.s_out_pm1) vo *= dl.s_out_pm1[ri];
-    const size_t out_slot = size_t(d_slot_map[orig_p]);
-    y_bf16[out_slot * 1536 + ri] = __bfloat16_as_ushort(__float2bfloat16(vo));
+    for (int j = 0; j < 4; ++j) {
+        const size_t ri = size_t(bx) * 128 + size_t(j) * 32 + lane;
+        float vo = r[j] / sqrtf(128.0f);
+        if (dl.s_out_bits) { if ((dl.s_out_bits[ri >> 3] >> (ri & 7)) & 1u) vo = -vo; }
+        else if (dl.s_out_pm1) vo *= dl.s_out_pm1[ri];
+        if (y_bf16) y_bf16[row + ri] = __bfloat16_as_ushort(__float2bfloat16(vo));
+        else y_f32[row + ri] = vo;
+    }
 }
 
 __device__ __forceinline__ float k5_gemm_b_accum(float facc, float sxb, int s_int, float centre, const float* cb_row, int b) {
@@ -522,11 +508,7 @@ __global__ __launch_bounds__(256) void k_exp_gemm_a8_fast(int which, const FitqD
     }
     if (y_final || y_bf16_out) {
         __syncthreads();
-        const int tid = int(threadIdx.x);
-        if (tid < 128) {
-            if (y_bf16_out) k4_out_had_epilogue_bf16_noinline(dl, sh_h, y_bf16_out, d_slot_map, p, blockIdx.x, tid);
-            else k4_out_had_epilogue_noinline(dl, sh_h, y_final, yf_stride, p, blockIdx.x, tid);
-        }
+        if (wave == 0) k4_out_epilogue_warp(dl, sh_h, y_final, yf_stride, y_bf16_out, d_slot_map, p, blockIdx.x, lane);
     }
 }
 
@@ -709,21 +691,18 @@ __global__ __launch_bounds__(256) void k_grp_rot_a8(const float* __restrict__ x_
     for (int j = 0; j < 4; ++j) { vr[j] = r[j] / sqrtf(128.0f); pk = fmaxf(pk, fabsf(vr[j])); }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) pk = fmaxf(pk, __shfl_xor_sync(0xffffffffffffffffull, pk, off));
-    double sc = pk > 0.0f ? (double(pk) / 32512.0) : 1.0;
+    const float inv = 127.0f / pk;
     int qs = 0;
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        int q16 = (int)rint(double(vr[j]) / sc);
-        if (q16 > 32512) q16 = 32512;
-        if (q16 < -32512) q16 = -32512;
-        int q8v = (q16 + 128) >> 8;
+        int q8v = a8_code(vr[j], pk, inv);
         q8[qbase + size_t(j) * 32 + lane] = (int8_t)q8v;
         qs += q8v;
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) qs += __shfl_xor_sync(0xffffffffffffffffull, qs, off);
     if (lane == 0) {
-        float sxf = float(sc * 256.0);
+        float sxf = float(a8_scale(pk) * 256.0);
         sx[size_t(r_local) * (EXP_LAT / 128) + g] = sxf;
         cb8[size_t(r_local) * (EXP_LAT / 128) + g] = sxf * float(qs);
     }
@@ -986,28 +965,25 @@ __global__ __launch_bounds__(256) void k_grp_wmma_a8(const FitqDeviceExpertPair*
         }
     }
 }
-__global__ __launch_bounds__(128) void k_grp_down_out(const float* __restrict__ ydn, int c0,
+// One warp per 128-row block, eight products per CTA, no barriers.
+__global__ __launch_bounds__(256) void k_grp_down_out(const float* __restrict__ ydn, int c0,
                                                      const FitqDeviceExpertPair* __restrict__ table,
                                                      const int* __restrict__ expert_index_map,
                                                      const int* __restrict__ d_p_orig, const int* __restrict__ d_eid_tile,
                                                      const int* __restrict__ d_cpad,
                                                      float* __restrict__ y_out, int y_stride,
                                                      uint16_t* __restrict__ y_bf16_out = nullptr, const int* __restrict__ d_slot_map = nullptr) {
-    const int r_local = blockIdx.x;
+    const int r_local = blockIdx.y * 8 + (threadIdx.x >> 5);
     const int gpos = c0 + r_local;
-    if (gpos >= d_cpad[0]) return;  // CTA-uniform
+    if (gpos >= d_cpad[0]) return;
     const int orig_p = d_p_orig[gpos];
-    if (orig_p < 0) return;  // CTA-uniform
+    if (orig_p < 0) return;
     const int e = d_eid_tile[gpos / GRP_PT];
     const int ti = expert_index_map ? expert_index_map[e] : e;
     const FitqDeviceLinear& dl = table[ti].down;
-    const int bx = blockIdx.y;
-    const int tid = threadIdx.x;
-    __shared__ float sh_h[128];
-    sh_h[tid] = ydn[size_t(r_local) * EXP_LAT + size_t(bx) * 128 + size_t(tid)];
-    __syncthreads();
-    if (y_bf16_out != nullptr) k4_out_had_epilogue_bf16_noinline(dl, sh_h, y_bf16_out, d_slot_map, orig_p, bx, tid);
-    else k4_out_had_epilogue_noinline(dl, sh_h, y_out, y_stride, orig_p, bx, tid);
+    const int bx = blockIdx.x;
+    k4_out_epilogue_warp(dl, ydn + size_t(r_local) * EXP_LAT + size_t(bx) * 128, y_out, y_stride, y_bf16_out, d_slot_map, orig_p, bx,
+                         threadIdx.x & 31);
 }
 
 __device__ __forceinline__ void k5_fwht4(float& r0, float& r1, float& r2, float& r3) {
@@ -1230,21 +1206,18 @@ __global__ __launch_bounds__(256) void k_grp_mid_reg_exact(const float* __restri
     for (int j = 0; j < 4; ++j) { vr[j] = vd[j] / sqrtf(128.0f); float pm = fabsf(vr[j]); pk = fmaxf(pk, pm); }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) pk = fmaxf(pk, __shfl_xor_sync(0xffffffffffffffffull, pk, off));
-    double sc = pk > 0.0f ? (double(pk) / 32512.0) : 1.0;
+    const float inv = 127.0f / pk;
     int qs = 0;
     #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        int q16 = (int)rint(double(vr[j]) / sc);
-        if (q16 > 32512) q16 = 32512;
-        if (q16 < -32512) q16 = -32512;
-        int q8v = (q16 + 128) >> 8;
+        int q8v = a8_code(vr[j], pk, inv);
         q8[qbase + size_t(j) * 32 + lane] = (int8_t)q8v;
         qs += q8v;
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) qs += __shfl_xor_sync(0xffffffffffffffffull, qs, off);
     if (lane == 0) {
-        float sxf = float(sc * 256.0);
+        float sxf = float(a8_scale(pk) * 256.0);
         sx[qbase / 128] = sxf;
         cb8[qbase / 128] = sxf * float(qs);
     }
@@ -1294,8 +1267,8 @@ static int launch_expert_grouped_a8(const FitqExpertBatch* batch, hipStream_t st
         k_grp_wmma_a8<0, 1><<<gg1, 256, 0, stream>>>(batch->expert_table, batch->expert_index_map, ws.d_eid_tile, ws.d_cpad,
                                                     ws.d_p_orig, c0, ws.q8_dn, ws.sx_dn, ws.cb8_dn, ws.ydn);
         if (stage_prof) hipEventRecord(ev[4], stream);
-        dim3 gd_out(unsigned(clen), unsigned(EXP_LAT / 128));
-        k_grp_down_out<<<gd_out, 128, 0, stream>>>(ws.ydn, c0, batch->expert_table, batch->expert_index_map,
+        dim3 gd_out(unsigned(EXP_LAT / 128), unsigned((clen + 7) / 8));
+        k_grp_down_out<<<gd_out, 256, 0, stream>>>(ws.ydn, c0, batch->expert_table, batch->expert_index_map,
                                                   ws.d_p_orig, ws.d_eid_tile, ws.d_cpad, batch->y_latent_out, EXP_LAT,
                                                   y_bf16_out, d_slot_map);
         if (stage_prof) {

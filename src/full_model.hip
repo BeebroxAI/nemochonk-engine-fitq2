@@ -1023,9 +1023,11 @@ private:
         int64_t halo_ws_st_cap = int64_t(std::llround((data.halo_max_gib - hcap_gib) * double(fitq::k5::K5_GIB)));
         if (halo_ws_st_cap < 0) throw std::runtime_error("K5 halo staging cap negative (halo cap exceeds halo_max_gib)");
         const uint64_t pinned_reserve = 128ull * 1024ull * 1024ull;
+        std::vector<int> fixed_owners;
+        if (pj.value("fixed_owners", false)) fixed_owners = pj.at("owners_flat").get<std::vector<int>>();
         fitq::k5::K5SetPlan plan = fitq::k5::build_set_plan(data, exl3_layers, halo_cap_bytes, rc, rt, t_slice,
                                                            sizeof(fitq::FitqDeviceExpertPair), ws_cap_dev, halo_ws_st_cap,
-                                                           pinned_reserve, true);
+                                                           pinned_reserve, true, pj.value("fixed_owners", false) ? &fixed_owners : nullptr);
         if (!plan.fit_ok) throw std::runtime_error("K5 placement plan fails cap/workspace/VRAM envelope on live rebuild");
         if (pj.contains("owners_flat")) {
             auto want_owners = pj.at("owners_flat").get<std::vector<int>>();
@@ -1116,8 +1118,9 @@ private:
 
     // Executes ONE linear slice (count <= linear_slice() and <= t_slice) on device dev stream stream.
     // y_out points to the destination slice start; when y_bf16 false, writes float32 directly into y_out.
+    // reuse_input: the previous slice on this stream left the same input, rotated with the same signs, in the workspace.
     void fitq_linear_slice_exec(const fitq::FitqDeviceLinear& dl, int count, const float* x, void* y_out,
-                                bool y_bf16, int dev, bool activated, hipStream_t stream, bool is_head = false) {
+                                bool y_bf16, int dev, bool activated, hipStream_t stream, bool is_head = false, bool reuse_input = false) {
         if (tokens_bad_check(count, dl)) throw std::runtime_error("bad FITQ2 slice dims/tokens");
         uint8_t* ws_base = fitq_ws_base(dev);
         if (!ws_base) throw std::runtime_error("missing FITQ2 workspace on device " + std::to_string(dev));
@@ -1142,7 +1145,8 @@ private:
         if (y_bf16 && uint64_t(dl.N) > fitq_prov_->max_bf16_n_for_dev(dev))
             throw std::runtime_error("FITQ2 BF16 linear N exceeds per-device max_bf16_N workspace");
         float* y_f32 = y_bf16 ? reinterpret_cast<float*>(ws_base + (is_head ? wso.hy_f32 : wso.y_f32)) : static_cast<float*>(y_out);
-        if (dl.rot_in == 128 && dl.s_in_bits) {
+        if (reuse_input) {
+        } else if (dl.rot_in == 128 && dl.s_in_bits) {
             fitq_input_a8_fused_launch(x, dl.s_in_bits, nullptr, count, dl.K, dl.rot_in, q8, sx, cb8, stream);
         } else {
             const float* sin_ptr = dl.s_in_pm1;
@@ -1194,6 +1198,22 @@ private:
             throw;
         }
         HIP_CHECK(hipSetDevice(prev_dev));
+    }
+
+    struct FitqFan { const fitq::FitqDeviceLinear& dl; float* y; const char* cov_suffix; };
+    // Trunk projections of one input. Each slice is rotated once for all projections that share their input signs.
+    void fitq_fan_exec(std::initializer_list<FitqFan> fan, int tokens, const float* x, hipStream_t stream, int cov_L) {
+        if (cov_active()) for (const FitqFan& f : fan) cov_note_fitq_linear(cov_L, f.cov_suffix);
+        HIP_CHECK(hipSetDevice(0));
+        for (int first = 0, count; first < tokens; first += count) {
+            count = linear_slice(tokens - first);
+            const fitq::FitqDeviceLinear* last = nullptr;
+            for (const FitqFan& f : fan) {
+                const bool reuse = last && f.dl.s_in_bits && f.dl.s_in_bits == last->s_in_bits && f.dl.K == last->K && f.dl.rot_in == last->rot_in;
+                fitq_linear_slice_exec(f.dl, count, x + size_t(first) * f.dl.K, f.y + size_t(first) * f.dl.N, false, 0, false, stream, false, reuse);
+                last = &f.dl;
+            }
+        }
     }
 
     void fitq_feed_forward(const fitq::FitqDeviceLinear& dl1, const fitq::FitqDeviceLinear& dl2, int tokens,
@@ -1987,17 +2007,12 @@ private:
         } else {
         if (p.dsa) {
             float* keys_values = qkv_ + tokens * Q;
-            if (p.fitq_attn->wq.active) fitq_linear_exec(p.fitq_attn->wq.dl, tokens, normed_, qkv_, false, 0, trunk_.stream, false, false, p.layer, ".attention.wq.weight");
-            else { cov_note_exl3_replaced(); linear(trunk_, p.wq, tokens, normed_, qkv_); }
-            if (p.fitq_attn->wk.active && p.fitq_attn->wv.active) {
-                fitq_linear_exec(p.fitq_attn->wk.dl, tokens, normed_, keys_values, false, 0, trunk_.stream, false, false, p.layer, ".attention.wk.weight");
-                fitq_linear_exec(p.fitq_attn->wv.dl, tokens, normed_, keys_values + tokens * KV, false, 0, trunk_.stream, false, false, p.layer, ".attention.wv.weight");
-            } else if (tokens <= LINEAR_TOKENS) {
-                cov_note_exl3_replaced();
-                const engine::Exl3View kv[] = {p.wk, p.wv};
-                engine::exl3_matmul(kv, 2, tokens, normed_, tokens, keys_values, stream, trunk_.scratch, engine::Exl3Output::Bf16);
+            if (p.fitq_attn->wq.active && p.fitq_attn->wk.active && p.fitq_attn->wv.active) {
+                fitq_fan_exec({{p.fitq_attn->wq.dl, qkv_, ".attention.wq.weight"}, {p.fitq_attn->wk.dl, keys_values, ".attention.wk.weight"},
+                               {p.fitq_attn->wv.dl, keys_values + tokens * KV, ".attention.wv.weight"}}, tokens, normed_, trunk_.stream, p.layer);
             } else {
                 cov_note_exl3_replaced();
+                linear(trunk_, p.wq, tokens, normed_, qkv_);
                 linear(trunk_, p.wk, tokens, normed_, keys_values);
                 linear(trunk_, p.wv, tokens, normed_, keys_values + tokens * KV);
             }
@@ -2018,10 +2033,9 @@ private:
             else { cov_note_exl3_replaced(); linear(trunk_, p.wo, tokens, attention_, update_); }
         } else {
             if (p.fitq_attn->wq.active && p.fitq_attn->wk.active && p.fitq_attn->wv.active && p.fitq_attn->wo_gate.active) {
-                fitq_linear_exec(p.fitq_attn->wq.dl, tokens, normed_, gq_, false, 0, trunk_.stream, false, false, p.layer, ".attention.wq.weight");
-                fitq_linear_exec(p.fitq_attn->wk.dl, tokens, normed_, gk_, false, 0, trunk_.stream, false, false, p.layer, ".attention.wk.weight");
-                fitq_linear_exec(p.fitq_attn->wv.dl, tokens, normed_, gv_, false, 0, trunk_.stream, false, false, p.layer, ".attention.wv.weight");
-                fitq_linear_exec(p.fitq_attn->wo_gate.dl, tokens, normed_, gdp_gate_, false, 0, trunk_.stream, false, false, p.layer, ".attention.wo_gate.weight");
+                fitq_fan_exec({{p.fitq_attn->wq.dl, gq_, ".attention.wq.weight"}, {p.fitq_attn->wk.dl, gk_, ".attention.wk.weight"},
+                               {p.fitq_attn->wv.dl, gv_, ".attention.wv.weight"}, {p.fitq_attn->wo_gate.dl, gdp_gate_, ".attention.wo_gate.weight"}},
+                              tokens, normed_, trunk_.stream, p.layer);
             } else {
                 cov_note_exl3_replaced();
                 const engine::Exl3Fan fans[] = {{p.wq, gq_}, {p.wk, gk_}, {p.wv, gv_}, {p.wo_gate, gdp_gate_}};

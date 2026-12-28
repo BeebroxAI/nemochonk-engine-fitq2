@@ -9,17 +9,19 @@ Tokens per second on that machine, 27 and 28 December 2026:
 
 | | EXL3 | FITQ2 |
 |---|---:|---:|
-| Prompt of about 128 tokens | 261 | 221 |
-| Prompt of about 1,024 tokens | 766 | 534 |
-| Prompt of about 4,096 tokens | 979 | 641 |
-| Prompt of about 8,192 tokens | 914 | 654 |
-| One chat | 59.9 | 51.4 |
-| Two chats together | 73.3 | 72.0 |
+| Prompt of about 128 tokens | 261 | 253 |
+| Prompt of about 1,024 tokens | 766 | 649 |
+| Prompt of about 4,096 tokens | 979 | 785 |
+| Prompt of about 8,192 tokens | 914 | 793 |
+| Prompt of 32,768 filler words | 1,093 to 1,185 | about 1,000 |
+| One chat | 59.9 | 51.7 |
+| Two chats together | 73.3 | 73.6 |
 
-Medians of three prompts and means of three answers. The runs were made at different times, not alternating.
+Medians of three prompts and means of three answers. The runs were made at different times, not alternating. The 32,768 row was measured with this
+version, the other FITQ2 rows with the one before it, which is 1 to 2% slower.
 
-Accuracy of this mix has only been compared with the original model on one prompt, with an earlier build: the mean KL divergence was 0.0058, against
-0.0149 for EXL3. One prompt is too little to call it more accurate.
+Accuracy has only been compared with the original model on one prompt. The mean KL divergence is 0.0074, against 0.0149 for EXL3, but the most likely
+token agrees on 98.2% of positions, against 99.3% for EXL3. One prompt is too little to call either more accurate.
 
 ## FITQ2
 

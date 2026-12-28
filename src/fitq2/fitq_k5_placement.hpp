@@ -428,7 +428,8 @@ inline K5SetPlan build_set_plan(const K5Data& data, const std::vector<int>& S_ex
                                 const std::vector<uint64_t>& routes_counts, const std::vector<int>& routes_tokens,
                                 uint64_t T_slice, uint64_t sizeof_pair_pod,
                                 uint64_t ws_cap_per_device_bytes, int64_t halo_ws_plus_staging_cap_bytes, uint64_t pinned_staging_bytes,
-                                bool store_members) {
+                                bool store_members, const std::vector<int>* fixed_owners = nullptr) {
+    // With fixed_owners the plan's own expert owners are used instead of the balancing rule. All size checks below still apply.
     K5SetPlan out;
     if (halo_ws_plus_staging_cap_bytes < 0 || halo_cap_bytes <= 0) { out.fit_ok = false; return out; }
     out.exl3_moe_layers = S_exl3_layers;
@@ -470,11 +471,12 @@ inline K5SetPlan build_set_plan(const K5Data& data, const std::vector<int>& S_ex
         }
     }
     const std::array<double, 3> expert_ms{28.3, 17.3, 37.5};
-    auto owners_opt = balanced_owners_exact(mixed, data.moe_layers, routes_counts, routes_tokens,
-                                            {out.caps_bytes[0], out.caps_bytes[1], out.caps_bytes[2]}, expert_ms, 1500.0);
+    auto owners_opt = fixed_owners ? std::optional<std::vector<int>>(*fixed_owners)
+                                   : balanced_owners_exact(mixed, data.moe_layers, routes_counts, routes_tokens,
+                                                           {out.caps_bytes[0], out.caps_bytes[1], out.caps_bytes[2]}, expert_ms, 1500.0);
     if (!owners_opt) { out.fit_ok = false; return out; }
     out.owners_flat = *owners_opt;
-    out.owners_ok = true;
+    out.owners_ok = out.owners_flat.size() == NL * 512;
     for (int d : out.owners_flat) if (d < 0 || d > 2) out.owners_ok = false;
     if (!out.owners_ok) { out.fit_ok = false; return out; }
 
