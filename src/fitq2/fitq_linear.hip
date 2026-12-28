@@ -842,7 +842,8 @@ extern "C" void fitq_ks_ws_unbind_all() {
     for (int d = 0; d < 8; ++d) { g_ks_ws_cnt[d] = 0; for (int i = 0; i < 8; ++i) { g_ks_ws_ptrs[d][i] = nullptr; g_ks_ws_tags[d][i] = 0; } }
 }
 
-__global__ __launch_bounds__(256) void k_out_hadamard128_warp(float* __restrict__ y, int N, const float* __restrict__ s_out_pm1,
+// Adds up the partial results of `splits` launches (one split: src is y itself) and rotates the sum.
+__global__ __launch_bounds__(256) void k_out_hadamard128_warp(const float* src, int splits, float* y, int N, const float* __restrict__ s_out_pm1,
                                                              const uint8_t* __restrict__ s_out_bits, int nblocks) {
     const int bid = blockIdx.x * 8 + (threadIdx.x >> 5);
     if (bid >= nblocks) return;
@@ -853,7 +854,10 @@ __global__ __launch_bounds__(256) void k_out_hadamard128_warp(float* __restrict_
     const size_t base = size_t(tok) * N + size_t(grp) * 128;
     float r[4];
     #pragma unroll
-    for (int i = 0; i < 4; ++i) r[i] = y[base + size_t(i) * 32 + lane];
+    for (int i = 0; i < 4; ++i) r[i] = src[base + size_t(i) * 32 + lane];
+    for (int k = 1; k < splits; ++k)
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) r[i] += src[size_t(k) * nblocks * 128 + base + size_t(i) * 32 + lane];
     #pragma unroll
     for (int w = 1; w < 32; w <<= 1) {
         bool low = (lane & w) == 0;
@@ -941,6 +945,8 @@ static int launch_common(const FitqDeviceLinear* dl, int use_a8, FitqDeviceActA8
     rp.f_bits = cs->f_bits; rp.sc = cs->sc; rp.delta = cs->delta;
     rp.family = (std::string(cs->family) == "Q2") ? 2 : (std::string(cs->family) == "Q3" ? 3 : 4);
 
+    const float* sums = y_out;  // what the output rotation reads
+    int splits = 1;
     if (use_a8 && fast && (dl->K >> 7) <= 256) {
         if (T <= 4) {  // Two chats with drafts take steps of 3 and 4 tokens.
             const int nb_blocks = (dl->N + 255) / 256;
@@ -957,7 +963,9 @@ static int launch_common(const FitqDeviceLinear* dl, int use_a8, FitqDeviceActA8
             else launch_gemv<4>(*dl, act_a8, grid, y_out, ks_buf, stream);
             hipError_t st0 = hipGetLastError();
             if (st0 != hipSuccess) return -10;
-            if (ks > 1) {
+            if (ks > 1 && dl->rot_out == 128) {
+                sums = ks_buf; splits = ks;
+            } else if (ks > 1) {
                 const size_t plane = size_t(dl->N) * size_t(T);
                 const size_t tot = plane;
                 size_t threads = 256;
@@ -988,7 +996,7 @@ static int launch_common(const FitqDeviceLinear* dl, int use_a8, FitqDeviceActA8
     if (st != hipSuccess) return -10;
     if (dl->rot_out == 128) {
         int nblocks = T * (dl->N / 128);
-        k_out_hadamard128_warp<<<dim3(unsigned((nblocks + 7) / 8)), 256, 0, stream>>>(y_out, dl->N, dl->s_out_pm1, dl->s_out_bits, nblocks);
+        k_out_hadamard128_warp<<<dim3(unsigned((nblocks + 7) / 8)), 256, 0, stream>>>(sums, splits, y_out, dl->N, dl->s_out_pm1, dl->s_out_bits, nblocks);
         st = hipGetLastError();
         if (st != hipSuccess) return -11;
     }

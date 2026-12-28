@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <vector>
 
 namespace fitq {
 std::atomic<int> g_fitq_grp_min_products{160};  // measured threshold minimum across 14 widths (98 interleaved points)
@@ -966,6 +967,101 @@ __global__ __launch_bounds__(256) void k_grp_wmma_a8(const FitqDeviceExpertPair*
         }
     }
 }
+// The same for Strix Halo and code 0 (24-bit states, 6 bits per step, 12 state words), without shared memory: a wave
+// unpacks the two weight tiles it multiplies, the lower lanes half of each tile and the upper lanes the other half.
+// Same order of additions as k_grp_wmma_a8. On the R9700 the wide operands do not exist, so the kernel stays empty there.
+template <int WHICH>
+__global__ __launch_bounds__(256) void k_grp_pair_a8(const FitqDeviceExpertPair* __restrict__ table, const int* __restrict__ expert_index_map,
+                                                    const int* __restrict__ d_eid_tile, const int* __restrict__ d_cpad,
+                                                    const int* __restrict__ d_p_orig, int c0, const int8_t* __restrict__ q8,
+                                                    const float* __restrict__ sx, const float* __restrict__ cb8, float* __restrict__ y_out) {
+#if !K5_WMMA_GFX12
+    constexpr int W = 28, STRIDE_Q = WHICH == 0 ? EXP_LAT : EXP_MCAP, SX_STRIDE = STRIDE_Q / 128;
+    const int r0 = blockIdx.y * GRP_PT, gpos = c0 + r0;
+    if (gpos >= d_cpad[0]) return;
+    const int e = d_eid_tile[gpos / GRP_PT];
+    if (e < 0) return;
+    const int ti = expert_index_map ? expert_index_map[e] : e;
+    const FitqDeviceLinear dl = WHICH == 0 ? table[ti].gate_up : table[ti].down;
+    const int lane = threadIdx.x & 31, wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5), row = lane & 15;
+    const bool upper = lane & 16;
+    const int nt_n = dl.N >> 4, nb = dl.K >> 7, nt = (blockIdx.x * 8 + wave) * 2;  // N is a multiple of 128, so nt + 1 exists
+    if (nt >= nt_n) return;
+    // A lane needs the neighbouring steps t and t + 1. Both states lie in one 64-bit window, both fine parts in one word.
+    const int t = row * 4 + (upper ? 2 : 0), start = ((t + 1) * 6 - 24 + 384) % 384;
+    const int j0 = start >> 5, j1 = j0 == 11 ? 0 : j0 + 1, off = start & 31, fine_at = 12 + (t >> 2), shift = 2 * (t & 3);
+    const uint32_t k0 = FITQ_K0[t & 3], k1 = FITQ_K0[(t & 3) + 1];
+    const uint32_t in0 = uint32_t(r0 + row) * STRIDE_Q, sx0 = uint32_t(r0 + wmma_c_off5(lane, lane & 7)) * SX_STRIDE;
+    const bool second = d_p_orig[gpos + 16] >= 0;  // the upper 16 rows hold products
+    // The pointer comes from the expert table; without the cast the compiler would use flat loads.
+    const auto* streams = (const __attribute__((address_space(1))) uint32_t*)dl.streams;
+    float f[2][2][8] = {};
+    for (int b = 0; b < nb; ++b) {
+        k5_i32x8 c[2][2] = {};
+        const auto* tw = streams + (size_t(b) * 8 * nt_n + nt) * W;
+        #pragma unroll
+        for (int u = 0; u < 8; ++u, tw += size_t(nt_n) * W) {
+            uint32_t au[2][4];
+            #pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                const auto* q = tw + n * W;
+                const uint64_t window = (uint64_t(q[j0]) << 32) | q[j1];
+                const uint32_t fine = q[fine_at] >> shift, m = 0x0F0F0F0Fu;
+                const uint32_t a0 = (uint32_t(window >> (40 - off)) & 0xFFFFFFu) * k0, a1 = (uint32_t(window >> (34 - off)) & 0xFFFFFFu) * k1;
+                const uint32_t w0 = (a0 & m) + ((a0 >> 4) & m) + 4u * (fine & 0x03030303u);
+                const uint32_t w1 = (a1 & m) + ((a1 >> 4) & m) + 4u * ((fine >> 2) & 0x03030303u);
+                const uint32_t o0 = __builtin_amdgcn_permlanex16(w0, w0, 0x76543210u, 0xFEDCBA98u, false, false);
+                const uint32_t o1 = __builtin_amdgcn_permlanex16(w1, w1, 0x76543210u, 0xFEDCBA98u, false, false);
+                au[n][0] = upper ? o0 : w0; au[n][1] = upper ? o1 : w1; au[n][2] = upper ? w0 : o0; au[n][3] = upper ? w1 : o1;
+            }
+            #pragma unroll
+            for (int g = 0; g < 2; ++g) if (!g || second) {
+                uint32_t x[4];
+                __builtin_memcpy(x, q8 + in0 + uint32_t(g) * 16 * STRIDE_Q + (b * 8 + u) * 16, 16);
+                #pragma unroll
+                for (int n = 0; n < 2; ++n) c[n][g] = wmma_iu8_acc5(c[n][g], au[n], reinterpret_cast<const int8_t*>(x));
+            }
+        }
+        #pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            // Each lane loads the scale of result lane % 8; a DPP8 broadcast hands it to the other lanes.
+            const uint32_t at = sx0 + uint32_t(g) * 16 * SX_STRIDE + b;
+            const uint32_t s = __builtin_bit_cast(uint32_t, sx[at]), z = __builtin_bit_cast(uint32_t, cb8[at]);
+#define FITQ_ADD(i) { const float si = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp8(s, i * 011111111)); \
+                      const float zi = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp8(z, i * 011111111)); \
+                      for (int n = 0; n < 2; ++n) f[n][g][i] = k5_gemm_b_accum(f[n][g][i], si, c[n][g][i], dl.centre, &zi, 0); }
+            FITQ_ADD(0) FITQ_ADD(1) FITQ_ADD(2) FITQ_ADD(3) FITQ_ADD(4) FITQ_ADD(5) FITQ_ADD(6) FITQ_ADD(7)
+#undef FITQ_ADD
+        }
+    }
+    const int stride = WHICH == 0 ? dl.N : EXP_LAT;
+    #pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        const int r = (nt + n) * 16 + row;
+        const float scale = dl.unit * dl.s_row[r];
+        #pragma unroll
+        for (int g = 0; g < 2; ++g) if (!g || second)
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) y_out[size_t(r0 + g * 16 + wmma_c_off5(lane, i)) * stride + r] = f[n][g][i] * scale;
+    }
+#endif
+}
+
+static bool on_gfx11() {
+    static const std::vector<bool> gfx11 = [] {
+        int n = 0;
+        hipGetDeviceCount(&n);
+        std::vector<bool> v(n);
+        for (int d = 0; d < n; ++d) {
+            hipDeviceProp_t prop;
+            v[d] = hipGetDeviceProperties(&prop, d) == hipSuccess && std::string(prop.gcnArchName).rfind("gfx11", 0) == 0;
+        }
+        return v;
+    }();
+    int d = 0;
+    return hipGetDevice(&d) == hipSuccess && d < int(gfx11.size()) && gfx11[d];
+}
+
 // One warp per 128-row block, eight products per CTA, no barriers.
 __global__ __launch_bounds__(256) void k_grp_down_out(const float* __restrict__ ydn, int c0,
                                                      const FitqDeviceExpertPair* __restrict__ table,
@@ -1265,6 +1361,7 @@ static int launch_expert_grouped_a8(const FitqExpertBatch* batch, hipStream_t st
     static const bool stage_prof = (getenv("K5_STAGE_PROF") != nullptr);
     hipEvent_t ev[6]; float st_sum[5] = {0,0,0,0,0};
     if (stage_prof) for (int i = 0; i < 6; ++i) hipEventCreate(&ev[i]);
+    const bool pair_tiles = on_gfx11() && GRP_PT == 32;
     for (int c0 = 0; c0 < cpad; c0 += GRP_CCHUNK) {
         const int clen = std::min(GRP_CCHUNK, ((cpad - c0 + GRP_PT - 1) / GRP_PT) * GRP_PT);
         if (stage_prof) hipEventRecord(ev[0], stream);
@@ -1274,14 +1371,18 @@ static int launch_expert_grouped_a8(const FitqExpertBatch* batch, hipStream_t st
                                                 ws.q8_gu, ws.sx_gu, ws.cb8_gu, x_bf16, d_tok_map);
         if (stage_prof) hipEventRecord(ev[1], stream);
         dim3 gg0((unsigned)gu_gx, (unsigned)(clen / GRP_PT));
-        k_grp_wmma_a8<0, 0><<<gg0, 256, 0, stream>>>(batch->expert_table, batch->expert_index_map, ws.d_eid_tile, ws.d_cpad,
+        if (pair_tiles) k_grp_pair_a8<0><<<dim3(unsigned((m_hint + 255) / 256), gg0.y), 256, 0, stream>>>(batch->expert_table, batch->expert_index_map, ws.d_eid_tile,
+                                                    ws.d_cpad, ws.d_p_orig, c0, ws.q8_gu, ws.sx_gu, ws.cb8_gu, ws.ygu);
+        else k_grp_wmma_a8<0, 0><<<gg0, 256, 0, stream>>>(batch->expert_table, batch->expert_index_map, ws.d_eid_tile, ws.d_cpad,
                                                     ws.d_p_orig, c0, ws.q8_gu, ws.sx_gu, ws.cb8_gu, ws.ygu);
         if (stage_prof) hipEventRecord(ev[2], stream);
         k_grp_mid_reg_exact<<<dim3(unsigned((m_hint + 127) / 128), unsigned((clen + 7) / 8)), 256, 0, stream>>>(ws.ygu, c0, batch->expert_table,
                                               batch->expert_index_map, ws.d_eid_tile, ws.d_cpad, ws.d_p_orig, ws.q8_dn, ws.sx_dn, ws.cb8_dn);
         if (stage_prof) hipEventRecord(ev[3], stream);
         dim3 gg1((unsigned)(EXP_LAT / 64), (unsigned)(clen / GRP_PT));
-        k_grp_wmma_a8<0, 1><<<gg1, 256, 0, stream>>>(batch->expert_table, batch->expert_index_map, ws.d_eid_tile, ws.d_cpad,
+        if (pair_tiles) k_grp_pair_a8<1><<<dim3(unsigned((EXP_LAT + 255) / 256), gg1.y), 256, 0, stream>>>(batch->expert_table, batch->expert_index_map, ws.d_eid_tile,
+                                                    ws.d_cpad, ws.d_p_orig, c0, ws.q8_dn, ws.sx_dn, ws.cb8_dn, ws.ydn);
+        else k_grp_wmma_a8<0, 1><<<gg1, 256, 0, stream>>>(batch->expert_table, batch->expert_index_map, ws.d_eid_tile, ws.d_cpad,
                                                     ws.d_p_orig, c0, ws.q8_dn, ws.sx_dn, ws.cb8_dn, ws.ydn);
         if (stage_prof) hipEventRecord(ev[4], stream);
         dim3 gd_out(unsigned(EXP_LAT / 128), unsigned((clen + 7) / 8));

@@ -1339,18 +1339,18 @@ private:
             m->fitq_idx_rtr_ok_[device][hslot] = false;
             int* hbase = m->fitq_idx_host_[device].get() + hslot * 49152;
             int* h_eids = hbase;
-            int* h_tok = hbase + 10240;
-            int* h_slot = hbase + 20480;
-            int* idx_host = hbase + 30720;
+            // Ids, tokens and slots lie one behind the other, so one copy brings all three to the GPU.
+            int* h_tok = hbase + nprod;
+            int* h_slot = h_tok + nprod;
+            const int* idx_host = h_slot;
+            d_tok = d_eids + nprod;
+            d_slot = d_tok + nprod;
             for (int i = 0; i < nprod; ++i) {
                 h_eids[i] = ce[size_t(i)];
                 h_tok[i] = cs[size_t(i)] / ROUTED;
                 h_slot[i] = cs[size_t(i)];
-                idx_host[i] = cs[size_t(i)];
             }
-            HIP_CHECK(hipMemcpyAsync(d_eids, h_eids, size_t(nprod) * sizeof(int), hipMemcpyHostToDevice, stream));
-            HIP_CHECK(hipMemcpyAsync(d_tok, h_tok, size_t(nprod) * sizeof(int), hipMemcpyHostToDevice, stream));
-            HIP_CHECK(hipMemcpyAsync(d_slot, h_slot, size_t(nprod) * sizeof(int), hipMemcpyHostToDevice, stream));
+            HIP_CHECK(hipMemcpyAsync(d_eids, h_eids, 3 * size_t(nprod) * sizeof(int), hipMemcpyHostToDevice, stream));
             HIP_CHECK(hipEventRecord(m->fitq_idx_h2d_ev_[device][hslot], stream));
             m->fitq_idx_h2d_ok_[device][hslot] = true;
 
