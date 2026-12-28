@@ -27,6 +27,7 @@ public:
     virtual uint64_t allocated_workspace_bytes(int dev) const = 0;
     virtual uint64_t live_slab_count() const = 0;
     virtual uint64_t overlap_write_bytes() const { return 0; }
+    virtual bool is_real_hip_backend() const { return false; }
     virtual uint64_t underfilled_slab_count() const { return 0; }
 };
 
@@ -206,6 +207,7 @@ private:
 // ---------------- Real HIP backends (compiled for engine use; NEVER instantiated in host tests) ----------------
 class HipSlabBackend : public SlabBackend {
 public:
+    bool is_real_hip_backend() const override { return true; }
     HipSlabBackend() = default;
     ~HipSlabBackend() override;
     void* allocate(int dev, uint64_t bytes, bool is_workspace, std::string& err) override;

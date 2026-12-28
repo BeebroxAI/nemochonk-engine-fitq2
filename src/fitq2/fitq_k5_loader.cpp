@@ -9,6 +9,10 @@
 #include <numeric>
 #include <tuple>
 
+extern "C" int fitq_experts_bind_device_workspaces(int dev, uintptr_t expert_slab_base, uint64_t expert_slab_bytes,
+                                                   const uint64_t* four_offsets);
+extern "C" void fitq_experts_unbind_all_workspaces();
+
 namespace fitq {
 namespace k5 {
 
@@ -85,6 +89,10 @@ WeightLoader::WeightLoader(SlabBackend* backend, PinnedPool* pool, MemFloorSourc
 WeightLoader::~WeightLoader() { unload(); }
 
 void WeightLoader::unload() {
+    if (backend_ && backend_->is_real_hip_backend()) {
+        (void)hipDeviceSynchronize();
+        fitq_experts_unbind_all_workspaces();
+    }
     for (auto& r : allocs_) if (r.handle) backend_->free(r.handle);
     allocs_.clear();
     if (pool_) pool_->free_all();
@@ -151,15 +159,48 @@ LoadResult WeightLoader::load(const K5Data& data, const K5SetPlan& plan, const T
             return abort_now("SLAB_BYTE_MISMATCH", "precheck", "member sum != slab total_bytes");
     }
 
+    // allocate ALL FITQ2 runtime workspaces during loading, behind memory-floor guards,
+    // never on first kernel use. Two contiguous pieces per device (Piece A main WS, Piece B expert scratch),
+    // each individually <= 128 MiB and together summing to plan.fitq_runtime_ws_bytes[d].
     for (int d = 0; d < 3; ++d) {
         uint64_t wsb = plan.fitq_runtime_ws_bytes[size_t(d)];
         if (wsb == 0) continue;
-        std::string err;
-        void* wh = backend_->allocate(d, wsb, true, err);
-        if (!wh) return abort_now("WS_ALLOC_FAIL", "workspace", err);
-        allocs_.push_back(AllocRec{wh, d, backend_->device_base(wh), wsb, true});
-        local_cum_ws[size_t(d)] += wsb;
-        res.workspace_buffers_allocated++;
+        K5WsOffsets wso = compute_k5_ws_offsets(plan.max_nonexp_k_dev[size_t(d)], plan.max_bf16_n_dev[size_t(d)],
+                                                plan.t_slice ? plan.t_slice : 263,
+                                                K5_EXPERT_CALL_PRODUCTS,
+                                                plan.pair_pod_bytes ? plan.pair_pod_bytes : sizeof(uint64_t) * 256);
+        if (wso.total_used != wsb || wso.main_slab_used == 0 || wso.expert_slab_used == 0) {
+            return abort_now("WS_LAYOUT_MISMATCH", "workspace", "compute_k5_ws_offsets total_used != plan.fitq_runtime_ws_bytes");
+        }
+        const uint64_t piece_bytes[2] = {wso.main_slab_used, wso.expert_slab_used};
+        void* wh[2] = {nullptr, nullptr};
+        uintptr_t base_b = 0;
+        for (int pi = 0; pi < 2; ++pi) {
+            uint64_t pb = piece_bytes[pi];
+            uint64_t avail_h = memsrc_->available_host_bytes();
+            if (avail_h < cfg_.host_floor_bytes) {
+                return abort_now("HOST_FLOOR", "ws_alloc_guard", "host MemAvailable would fall below floor on workspace alloc");
+            }
+            if (d == 0 || d == 1) {
+                uint64_t fv = memsrc_->free_vram_bytes(d);
+                if (fv < pb || (fv - pb) < cfg_.vram_floor_bytes) {
+                    return abort_now("VRAM_FLOOR", "ws_alloc_guard", "R9700 free VRAM guard would fall below floor on workspace alloc");
+                }
+            }
+            std::string err;
+            void* p = backend_->allocate(d, pb, true, err);
+            if (!p) return abort_now("WS_ALLOC_FAIL", "workspace", err);
+            allocs_.push_back(AllocRec{p, d, backend_->device_base(p), pb, true});
+            wh[pi] = p;
+            if (pi == 1) base_b = backend_->device_base(p);
+            local_cum_ws[size_t(d)] += pb;
+            res.workspace_buffers_allocated++;
+        }
+        if (backend_->is_real_hip_backend()) {
+            uint64_t ew4[4] = {wso.ew_exp_off[0], wso.ew_grp_off[0], wso.ew_exp_off[1], wso.ew_grp_off[1]};
+            int brc = fitq_experts_bind_device_workspaces(d, base_b, wso.expert_slab_used, ew4);
+            if (brc != 0) return abort_now("WS_BIND_FAIL", "workspace", "failed to bind preallocated expert workspaces on dev " + std::to_string(d));
+        }
     }
 
     std::vector<size_t> order(plan.slabs.size());

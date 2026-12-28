@@ -1,5 +1,5 @@
 #pragma once
-// Exact C++/HIP port of fitq_codec ring decode (Python reference decoder of https://github.com/Morrowmake/fitq).
+// Exact C++/HIP port of fitq_codec ring decode (ref/fitq_codec.py lines 158-307).
 // Pure integer bit math, header-only __host__ __device__ — no HIP runtime calls inside.
 #include <cstdint>
 #include <cstring>

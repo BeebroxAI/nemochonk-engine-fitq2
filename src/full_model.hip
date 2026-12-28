@@ -21,6 +21,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #include "exl3.hpp"
+#include <map>
 #include <hip/hip_bf16.h>
 #include "fitq_common.hpp"
 #include "fitq_k5_loader.hpp"
@@ -34,6 +35,9 @@ extern "C" void nemochonk_gdp_tokens(hipStream_t, int, float*, float*, float*,
     const float*, const float*, const float*, const uint16_t*, const uint16_t*, const uint16_t*,
     const uint16_t*, const uint16_t*, const uint16_t*, float*, float*, float*, float*, float*, float*, ptrdiff_t);
 
+#ifdef K5_LOAD_SIM
+static uint64_t g_sim_host_avail_override = 0;
+#endif
 namespace {
 using namespace model;
 struct Block { int id, attention, ffn; std::string mixer, ffn_type; bool indexer; };
@@ -107,6 +111,9 @@ void dense(hipStream_t stream, int tokens, const uint16_t* w, const float* x, fl
 }
 size_t align8(size_t bytes) { return (bytes + 7) & ~size_t(7); }
 
+extern "C" void fitq_input_a8_fused_launch(const float* x, const uint8_t* s_in_bits, float* x_rot_out,
+                                           int rows, int K, int rot_in, int8_t* q8_out, float* sx_out, float* cb8_out,
+                                           hipStream_t stream);
 // ---------------- K5c device helpers (packed sign unpack, bf16 gather/scatter, EXL3-exact Activated, BF16 RNE) ----------------
 __global__ __launch_bounds__(256) void k5_unpack_signs_pm1(const uint8_t* __restrict__ bits, float* __restrict__ out, int n) {
     int i = blockIdx.x * 256 + threadIdx.x;
@@ -121,6 +128,15 @@ __global__ __launch_bounds__(128) void k5_gather_latents_f32_from_bf16(const uin
     for (int col = threadIdx.x; col < LATENT; col += 128) {
         uint16_t u = lat_bf16[size_t(t) * LATENT + size_t(col)];
         x_f32[size_t(p) * LATENT + size_t(col)] = __uint_as_float(uint32_t(u) << 16);
+    }
+}
+__global__ __launch_bounds__(128) void k5_gather_tokens_seq_f32(const uint16_t* __restrict__ lat_bf16,
+                                                                float* __restrict__ x_f32, int ntok) {
+    int t = blockIdx.x;
+    if (t >= ntok) return;
+    for (int col = threadIdx.x; col < LATENT; col += 128) {
+        uint16_t u = lat_bf16[size_t(t) * LATENT + size_t(col)];
+        x_f32[size_t(t) * LATENT + size_t(col)] = __uint_as_float(uint32_t(u) << 16);
     }
 }
 __global__ __launch_bounds__(128) void k5_scatter_f32_to_bf16(const float* __restrict__ y_f32, uint16_t* __restrict__ outputs,
@@ -280,6 +296,7 @@ public:
             init_fitq_provider(k5_json, prep_json, fitq_ckpt);
         }
         load();
+        if (getenv("K5_PLAN_JSON")) { if (fitq_prepared_router_device_ != router_device_) throw std::runtime_error("data.router_device != router_device_ after load"); }
         allocate_state();
         build_plan();
         if (drafting_) build_drafter();
@@ -289,6 +306,8 @@ public:
         }
     }
     ~FullModel() {
+        destroy_fitq_idx_events();
+        for (fitq::FitqDeviceExpertPair* tables : fitq_expert_tables_) (void)hipFree(tables);
         fitq_prov_ = nullptr;
         fitq_loader_.reset();
         fitq_pool_.reset();
@@ -408,7 +427,7 @@ public:
         return ended;
     }
     int max_seq() const { return max_seq_; }
-    // ---- Execution counters (dedicated coverage session only via K5_COV_DIR) ----
+    // ---- execution counters (dedicated coverage session only via K5_COV_DIR) ----
     bool cov_active() const { return cov_enabled_ && !cov_done_; }
     void cov_init_once() {
         if (cov_checked_) return;
@@ -837,6 +856,33 @@ private:
     };
     std::vector<HeadShare> head_;
     hipEvent_t head_input_ready_;
+    // RAII slab per (EXL3 layer, owner device) for relocated EXL3 expert weights.
+    // Declared after devices_ so destroyed before devices_ on normal OR exception exit; removes interior pointers before ~Device.
+    struct RelocSlab {
+        void* ptr = nullptr;
+        size_t cap = 0, used = 0;
+        int device = -1, layer = -1;
+        FullDevice* dev_obj = nullptr;
+        std::vector<std::string> names;
+        RelocSlab() = default;
+        RelocSlab(const RelocSlab&) = delete;
+        RelocSlab& operator=(const RelocSlab&) = delete;
+        ~RelocSlab() {
+            if (dev_obj) {
+                for (const std::string& nm : names) {
+                    dev_obj->weights.erase(nm);
+                    dev_obj->weight_sizes.erase(nm);
+                }
+            }
+            if (ptr) {
+                (void)hipSetDevice(device);
+                (void)hipFree(ptr);
+                ptr = nullptr;
+            }
+        }
+    };
+    std::map<std::pair<int, int>, RelocSlab> reloc_slabs_;
+    std::array<size_t, 3> reloc_slab_bytes_dev_{{0, 0, 0}};
     // K5c FITQ2 provider state (all empty/null by default; only allocated when K5_PLAN_JSON env is set)
     std::unique_ptr<fitq::k5::HipSlabBackend> fitq_backend_;
     std::unique_ptr<fitq::k5::HipPinnedAllocator> fitq_pinned_alloc_;
@@ -849,9 +895,36 @@ private:
     std::vector<fitq::k5::FitqAttnLinear> fitq_head_;
     uintptr_t fitq_stream_bound_[3][2] = {{0, 0}, {0, 0}, {0, 0}};
     std::array<HostBuffer<int>, 3> fitq_idx_host_;
+    // Per device, the 512 expert pairs of every FITQ2 layer. Written once after loading, so launches never wait for a copy.
+    std::array<fitq::FitqDeviceExpertPair*, 3> fitq_expert_tables_{};
+    std::map<int, int> fitq_table_index_;  // layer -> its table
     std::array<std::array<hipEvent_t, 8>, 3> fitq_idx_h2d_ev_{}, fitq_idx_rtr_ev_{};
     std::array<std::array<bool, 8>, 3> fitq_idx_h2d_ok_{}, fitq_idx_rtr_ok_{};
     std::array<uint32_t, 3> fitq_idx_ring_{0, 0, 0};
+    bool fitq_idx_events_created_ = false;
+    int fitq_idx_rtr_ev_dev_ = 0;
+    int fitq_prepared_router_device_ = -1;
+    void destroy_fitq_idx_events() {
+        if (!fitq_idx_events_created_) return;
+        int prev_dev = -1;
+        (void)hipGetDevice(&prev_dev);
+        for (int d = 0; d < 3; ++d) {
+            (void)hipSetDevice(d);
+            for (int s = 0; s < 8; ++s) {
+                if (fitq_idx_h2d_ev_[d][s]) { (void)hipEventDestroy(fitq_idx_h2d_ev_[d][s]); fitq_idx_h2d_ev_[d][s] = nullptr; }
+                fitq_idx_h2d_ok_[d][s] = false;
+            }
+        }
+        (void)hipSetDevice(fitq_idx_rtr_ev_dev_);
+        for (int d = 0; d < 3; ++d) {
+            for (int s = 0; s < 8; ++s) {
+                if (fitq_idx_rtr_ev_[d][s]) { (void)hipEventDestroy(fitq_idx_rtr_ev_[d][s]); fitq_idx_rtr_ev_[d][s] = nullptr; }
+                fitq_idx_rtr_ok_[d][s] = false;
+            }
+        }
+        if (prev_dev >= 0) (void)hipSetDevice(prev_dev);
+        fitq_idx_events_created_ = false;
+    }
     Queue trunk_;
     // Drafts one token per step if the manifest has the multi-token-prediction
     // layer. DRAFT=0 turns it off.
@@ -948,6 +1021,7 @@ private:
         const uint64_t ws_cap_dev = fitq::k5::K5_GIB / 4ull;
         double hcap_gib = double(halo_cap_bytes) / double(fitq::k5::K5_GIB);
         int64_t halo_ws_st_cap = int64_t(std::llround((data.halo_max_gib - hcap_gib) * double(fitq::k5::K5_GIB)));
+        if (halo_ws_st_cap < 0) throw std::runtime_error("K5 halo staging cap negative (halo cap exceeds halo_max_gib)");
         const uint64_t pinned_reserve = 128ull * 1024ull * 1024ull;
         fitq::k5::K5SetPlan plan = fitq::k5::build_set_plan(data, exl3_layers, halo_cap_bytes, rc, rt, t_slice,
                                                            sizeof(fitq::FitqDeviceExpertPair), ws_cap_dev, halo_ws_st_cap,
@@ -970,13 +1044,50 @@ private:
         if (res.pinned_after_load_bytes != 0) throw std::runtime_error("K5 pinned pool not zero after load");
         fitq_prov_ = fitq_loader_->provider();
         fitq_exl3_layers_ = exl3_layers;
-        for (int d = 0; d < 3; ++d) {
-            fitq_idx_host_[d] = host_buffer<int>(32768);
-            for (int s = 0; s < 8; ++s) {
-                HIP_CHECK(hipEventCreateWithFlags(&fitq_idx_h2d_ev_[d][s], hipEventDisableTiming));
-                HIP_CHECK(hipEventCreateWithFlags(&fitq_idx_rtr_ev_[d][s], hipEventDisableTiming));
-                fitq_idx_h2d_ok_[d][s] = false; fitq_idx_rtr_ok_[d][s] = false;
+        for (int d = 0; d < 3; ++d) fitq_idx_host_[d] = host_buffer<int>(393216);
+        std::vector<fitq::FitqDeviceExpertPair> tables;
+        for (int layer : data.moe_layers) {
+            if (std::find(exl3_layers.begin(), exl3_layers.end(), layer) != exl3_layers.end()) continue;
+            fitq_table_index_[layer] = int(tables.size() / 512);
+            for (int e = 0; e < 512; ++e)
+                if (!fitq_prov_->get_expert_pair(layer, e, tables.emplace_back()))
+                    throw std::runtime_error("provider missing expert pair during table build");
+        }
+        if (!tables.empty()) {
+            const size_t bytes = tables.size() * sizeof(tables[0]);
+            int previous = 0;
+            HIP_CHECK(hipGetDevice(&previous));
+            for (int d = 0; d < 3; ++d) {
+                HIP_CHECK(hipSetDevice(d));
+                HIP_CHECK(hipMalloc(&fitq_expert_tables_[d], bytes));
+                HIP_CHECK(hipMemcpy(fitq_expert_tables_[d], tables.data(), bytes, hipMemcpyHostToDevice));
             }
+            HIP_CHECK(hipSetDevice(previous));
+        }
+        fitq_idx_rtr_ev_dev_ = data.router_device;
+        fitq_prepared_router_device_ = data.router_device;
+        int prev_dev_ev = 0;
+        HIP_CHECK(hipGetDevice(&prev_dev_ev));
+        fitq_idx_events_created_ = true;
+        try {
+            for (int d = 0; d < 3; ++d) {
+                HIP_CHECK(hipSetDevice(d));
+                for (int s = 0; s < 8; ++s) {
+                    HIP_CHECK(hipEventCreateWithFlags(&fitq_idx_h2d_ev_[d][s], hipEventDisableTiming));
+                    fitq_idx_h2d_ok_[d][s] = false;
+                }
+            }
+            HIP_CHECK(hipSetDevice(fitq_idx_rtr_ev_dev_));
+            for (int d = 0; d < 3; ++d) {
+                for (int s = 0; s < 8; ++s) {
+                    HIP_CHECK(hipEventCreateWithFlags(&fitq_idx_rtr_ev_[d][s], hipEventDisableTiming));
+                    fitq_idx_rtr_ok_[d][s] = false;
+                }
+            }
+            HIP_CHECK(hipSetDevice(prev_dev_ev));
+        } catch (...) {
+            destroy_fitq_idx_events();
+            throw;
         }
         std::cout << "K5 FITQ2 provider loaded: fitq_slabs=" << res.slabs_loaded
                   << " nonshared_pieces=" << res.nonshared_loaded_count
@@ -1020,27 +1131,28 @@ private:
             else if (fitq_stream_bound_[dev][slot] != stag) throw std::runtime_error("FITQ2 linear scratch region reused on a different stream (WS_SAFE)");
         }
         float* x_rot = reinterpret_cast<float*>(ws_base + (is_head ? wso.hx_rot : wso.x_rot));
-        int8_t* q8 = reinterpret_cast<int8_t*>(ws_base + wso.q8);
-        float* sx = reinterpret_cast<float*>(ws_base + wso.sx);
-        float* cb8 = reinterpret_cast<float*>(ws_base + wso.cb8);
-        float* sin_ws = reinterpret_cast<float*>(ws_base + wso.sin_f32);
-        if (is_head) {
-            q8 = reinterpret_cast<int8_t*>(ws_base + wso.hq8);
-            sx = reinterpret_cast<float*>(ws_base + wso.hsx);
-            cb8 = reinterpret_cast<float*>(ws_base + wso.hcb8);
-            sin_ws = reinterpret_cast<float*>(ws_base + wso.hsin);
-        }
-        const float* sin_ptr = dl.s_in_pm1;
-        if (dl.s_in_bits) {
-            k5_unpack_signs_pm1<<<unsigned((dl.K + 255) / 256), 256, 0, stream>>>(dl.s_in_bits, sin_ws, dl.K);
-            sin_ptr = sin_ws;
-        }
-        if (!sin_ptr) throw std::runtime_error("FITQ2 linear missing input signs");
+        int8_t* q8 = reinterpret_cast<int8_t*>(ws_base + (is_head ? wso.hq8 : wso.q8));
+        float* sx = reinterpret_cast<float*>(ws_base + (is_head ? wso.hsx : wso.sx));
+        float* cb8 = reinterpret_cast<float*>(ws_base + (is_head ? wso.hcb8 : wso.cb8));
+        float* sin_ws = reinterpret_cast<float*>(ws_base + (is_head ? wso.hsin : wso.sin_f32));
+        { int kb_rc = fitq::fitq_ks_ws_bind(dev, stream, reinterpret_cast<void*>(ws_base + (is_head ? wso.hks_ws : wso.ks_ws)));
+          if (kb_rc != 0) throw std::runtime_error("fitq_ks_ws_bind failed rc=" + std::to_string(kb_rc)); }
+        (void)sin_ws;
+        if (!dl.s_in_bits && !dl.s_in_pm1) throw std::runtime_error("FITQ2 linear missing input signs");
         if (y_bf16 && uint64_t(dl.N) > fitq_prov_->max_bf16_n_for_dev(dev))
             throw std::runtime_error("FITQ2 BF16 linear N exceeds per-device max_bf16_N workspace");
-        float* y_f32 = y_bf16 ? reinterpret_cast<float*>(ws_base + wso.y_f32) : static_cast<float*>(y_out);
-        fitq::launch_input_hadamard_f32(x, sin_ptr, x_rot, count, dl.K, dl.rot_in, stream);
-        fitq::launch_a8_quant_128(x_rot, count, dl.K, q8, sx, cb8, stream);
+        float* y_f32 = y_bf16 ? reinterpret_cast<float*>(ws_base + (is_head ? wso.hy_f32 : wso.y_f32)) : static_cast<float*>(y_out);
+        if (dl.rot_in == 128 && dl.s_in_bits) {
+            fitq_input_a8_fused_launch(x, dl.s_in_bits, nullptr, count, dl.K, dl.rot_in, q8, sx, cb8, stream);
+        } else {
+            const float* sin_ptr = dl.s_in_pm1;
+            if (dl.s_in_bits) {
+                k5_unpack_signs_pm1<<<unsigned((dl.K + 255) / 256), 256, 0, stream>>>(dl.s_in_bits, sin_ws, dl.K);
+                sin_ptr = sin_ws;
+            }
+            fitq::launch_input_hadamard_f32(x, sin_ptr, x_rot, count, dl.K, dl.rot_in, stream);
+            fitq::launch_a8_quant_128(x_rot, count, dl.K, q8, sx, cb8, stream);
+        }
         fitq::FitqDeviceLinear dl_local = dl;
         int rc = fitq::fitq_linear_launch(&dl_local, 1, fitq::FitqDeviceActA8{q8, sx, cb8}, nullptr, count, y_f32, 0, stream);
         if (rc != 0) throw std::runtime_error("fitq_linear_launch failed rc=" + std::to_string(rc));
@@ -1049,7 +1161,7 @@ private:
             k5_activated_inplace<<<unsigned((n + 255) / 256), 256, 0, stream>>>(y_f32, n);
         }
         if (y_bf16) {
-            uint16_t* yb_ws = reinterpret_cast<uint16_t*>(ws_base + wso.y_bf16);
+            uint16_t* yb_ws = reinterpret_cast<uint16_t*>(ws_base + (is_head ? wso.hy_bf16 : wso.y_bf16));
             size_t n = size_t(count) * size_t(dl.N);
             k5_f32_to_bf16_rne<<<unsigned((n + 255) / 256), 256, 0, stream>>>(y_f32, yb_ws, n);
             HIP_CHECK(hipMemcpyAsync(static_cast<uint16_t*>(y_out), yb_ws, n * sizeof(uint16_t), hipMemcpyDefault, stream));
@@ -1105,17 +1217,62 @@ private:
         HIP_CHECK(hipSetDevice(prev_dev));
     }
 
-    void projection_on_device(const std::string& prefix, int device) {
+    static size_t align256_sz(size_t x) { return (x + 255) & ~size_t(255); }
+
+    void ensure_reloc_slab(int layer_L, int device) {
+        const std::pair<int, int> key(layer_L, device);
+        if (reloc_slabs_.count(key)) return;
+        size_t cap = 0;
+        const std::string lprefix = "layers." + std::to_string(layer_L) + ".experts.";
+        for (int e = 0; e < 512; ++e) {
+            std::string ep = lprefix + std::to_string(e) + ".";
+            int owner_e = fitq_prov_->expert_owner_device(layer_L, e);
+            if (owner_e != device || owner_e == source_.at(ep + "w1.trellis").device) continue;
+            for (const char* w : {"w1", "w2"}) {
+                for (const char* s : {".trellis", ".suh", ".svh"}) {
+                    const std::string nm = ep + w + s;
+                    if (!devices_[device]->weights.count(nm)) cap += align256_sz(source_.at(nm).size);
+                }
+            }
+        }
+        if (cap == 0) cap = 256;
+        uint64_t avail_h = fitq_memsrc_ ? fitq_memsrc_->available_host_bytes() : 0;
+#ifdef K5_LOAD_SIM
+        if (g_sim_host_avail_override != 0) avail_h = g_sim_host_avail_override;
+#endif
+        if (avail_h < (8ull << 30)) throw std::runtime_error("relocation slab host memory floor (<8 GiB MemAvailable)");
+        if (device == 0 || device == 1) {
+            uint64_t fv = fitq_memsrc_ ? fitq_memsrc_->free_vram_bytes(device) : 0;
+            if (fv < cap || (fv - cap) < (1ull << 29)) throw std::runtime_error("relocation slab R9700 free VRAM floor (<0.5 GiB free after slab)");
+        }
+        HIP_CHECK(hipSetDevice(device));
+        void* sp = nullptr;
+        HIP_CHECK(hipMalloc(&sp, cap));
+        auto ins = reloc_slabs_.try_emplace(key);
+        RelocSlab& rs = ins.first->second;
+        rs.ptr = sp; rs.cap = cap; rs.used = 0; rs.device = device; rs.layer = layer_L;
+        rs.dev_obj = devices_[device].get();
+        reloc_slab_bytes_dev_[device] += cap;
+    }
+
+    // stem must end in w1 or w2. Called ONLY on provider-active relocation path (null path never enters here).
+    void projection_on_device(const std::string& stem, int device, int layer_L) {
+        ensure_reloc_slab(layer_L, device);
+        RelocSlab& rs = reloc_slabs_.at({layer_L, device});
         for (const char* suffix : {".trellis", ".suh", ".svh"}) {
-            std::string name = prefix + suffix;
+            std::string name = stem + suffix;
             if (devices_[device]->weights.count(name)) continue;
             const auto& info = source_.at(name);
             if (info.cut != 1 || info.cards != 1) throw std::runtime_error("unexpected multi-card EXL3 expert tensor " + name);
             size_t size = info.size;
+            size_t off = align256_sz(rs.used);
+            if (off + size > rs.cap) throw std::runtime_error("relocation slab capacity exceeded on layer " + std::to_string(layer_L));
             HIP_CHECK(hipSetDevice(device));
-            void* ptr = devices_[device]->allocate(size);  // slab == nullptr in K5 mode -> per-tensor hipMalloc on target device
+            void* ptr = static_cast<char*>(rs.ptr) + off;
+            rs.used = off + size;
             devices_[device]->weights[name] = ptr;
             devices_[device]->weight_sizes[name] = size;
+            rs.names.push_back(name);
             source_.copy(name, ptr, devices_[device]->compute, 0);
         }
     }
@@ -1125,7 +1282,6 @@ private:
         Lane* lane;
         const BlockPlan* pblk;
         int last_reject = 0;
-        bool table_uploaded = false;
 
         void orig_launch_experts(const fitq::k5::LayerExpertLaunchView& v) {
             m->cov_note_moe(v.layer_L, false);
@@ -1136,8 +1292,7 @@ private:
         void fitq_experts_products(int layer_L, int device, int nprod, const std::vector<int>& ce,
                                    const std::vector<int>& cs, const fitq::k5::LayerExpertLaunchView& v) {
             m->cov_note_moe(layer_L, true);
-            const int P_call = fitq::k5::K5_EXPERT_CALL_PRODUCTS;
-            if (nprod <= 0 || nprod > P_call) throw std::runtime_error("K5 expert chunk nprod out of range");
+            if (nprod <= 0 || nprod > fitq::k5::K5_ROUTING_PRODUCT_CHUNK) throw std::runtime_error("K5 expert chunk nprod out of range");
             const Queue& queue = m->expert_queues_[device];
             hipStream_t stream = queue.stream;
             HIP_CHECK(hipSetDevice(device));
@@ -1149,21 +1304,30 @@ private:
             int* d_eids = reinterpret_cast<int*>(ws_base + wso.exp_eids);
             int* d_tok = reinterpret_cast<int*>(ws_base + wso.exp_tok);
             int* d_slot = reinterpret_cast<int*>(ws_base + wso.exp_slot);
-            fitq::FitqDeviceExpertPair* d_table = reinterpret_cast<fitq::FitqDeviceExpertPair*>(ws_base + wso.exp_table);
+            const fitq::FitqDeviceExpertPair* d_table = m->fitq_expert_tables_[device] + size_t(m->fitq_table_index_.at(pblk->layer)) * 512;
+            fitq::FitqDeviceExpertPair first;
+            if (!m->fitq_prov_->get_expert_pair(pblk->layer, 0, first)) throw std::runtime_error("provider missing expert pair");
+            const int m_hint_local = first.gate_up.N;  // the same for all experts of a layer
 
+            HIP_CHECK(hipStreamWaitEvent(stream, lane->latents_ready, 0));
+            // GROUP FIRST over the full routing chunk (nprod <= K5_ROUTING_PRODUCT_CHUNK = 10240).
+            // H2D indices once per chunk; grouped entry groups all products before internal CCHUNK sub-tiling and
+            // reads bf16 latents directly via d_tok / writes bf16 outputs directly via d_slot (no exp_xf32/exp_yf32 growth).
             const int hslot = int(m->fitq_idx_ring_[device] & 7u);
             m->fitq_idx_ring_[device]++;
             if (m->fitq_idx_h2d_ok_[device][hslot]) { HIP_CHECK(hipEventSynchronize(m->fitq_idx_h2d_ev_[device][hslot])); }
             if (m->fitq_idx_rtr_ok_[device][hslot]) { HIP_CHECK(hipEventSynchronize(m->fitq_idx_rtr_ev_[device][hslot])); }
             m->fitq_idx_rtr_ok_[device][hslot] = false;
-            int* hbase = m->fitq_idx_host_[device].get() + hslot * 4096;
+            int* hbase = m->fitq_idx_host_[device].get() + hslot * 49152;
             int* h_eids = hbase;
-            int* h_tok = hbase + 1024;
-            int* h_slot = hbase + 2048;
+            int* h_tok = hbase + 10240;
+            int* h_slot = hbase + 20480;
+            int* idx_host = hbase + 30720;
             for (int i = 0; i < nprod; ++i) {
                 h_eids[i] = ce[size_t(i)];
                 h_tok[i] = cs[size_t(i)] / ROUTED;
                 h_slot[i] = cs[size_t(i)];
+                idx_host[i] = cs[size_t(i)];
             }
             HIP_CHECK(hipMemcpyAsync(d_eids, h_eids, size_t(nprod) * sizeof(int), hipMemcpyHostToDevice, stream));
             HIP_CHECK(hipMemcpyAsync(d_tok, h_tok, size_t(nprod) * sizeof(int), hipMemcpyHostToDevice, stream));
@@ -1171,46 +1335,52 @@ private:
             HIP_CHECK(hipEventRecord(m->fitq_idx_h2d_ev_[device][hslot], stream));
             m->fitq_idx_h2d_ok_[device][hslot] = true;
 
-            int m_hint_local = 0;
-            if (!table_uploaded) {
-                std::vector<fitq::FitqDeviceExpertPair> th(512);
-                for (int e = 0; e < 512; ++e) {
-                    if (!m->fitq_prov_->get_expert_pair(pblk->layer, e, th[size_t(e)]))
-                        throw std::runtime_error("provider missing expert pair during table build");
+            int rc_g = -6;
+            if (fitq::fitq_experts_will_use_grouped(nprod, 1) != 0) {
+                const uint16_t* x_bf16_direct = nullptr;
+                if (v.tokens <= fitq::k5::K5_EXP_STAGE_PRODUCTS) {
+                    k5_gather_tokens_seq_f32<<<unsigned(v.tokens), 128, 0, stream>>>(
+                        static_cast<const uint16_t*>(v.lane_latents_host), x_f32, v.tokens);
+                } else {
+                    x_bf16_direct = static_cast<const uint16_t*>(v.lane_latents_host);
                 }
-                HIP_CHECK(hipMemcpy(d_table, th.data(), th.size() * sizeof(fitq::FitqDeviceExpertPair), hipMemcpyHostToDevice));
-                table_uploaded = true;
-                m_hint_local = th[0].gate_up.N;
+                fitq::FitqExpertBatch fbg{};
+                fbg.expert_table = d_table;
+                fbg.expert_index_map = nullptr;
+                fbg.max_experts = 512;
+                fbg.d_expert_ids = d_eids;
+                fbg.x_latent = x_f32;
+                fbg.y_latent_out = nullptr;
+                fbg.T = nprod;
+                fbg.topk = 1;
+                fbg.m_l_hint = m_hint_local;
+                rc_g = fitq::fitq_experts_launch_grouped_bf16(&fbg, x_bf16_direct,
+                                                              d_tok, static_cast<uint16_t*>(v.outputs_ptr), d_slot, 0, stream);
+            }
+            if (rc_g == -6) {
+                // bf16-direct ungrouped small-P fallback (no gather/scatter staging kernels).
+                fitq::FitqExpertBatch fb{};
+                fb.expert_table = d_table;
+                fb.expert_index_map = nullptr;
+                fb.max_experts = 512;
+                fb.d_expert_ids = d_eids;
+                fb.x_latent = nullptr;
+                fb.y_latent_out = nullptr;
+                fb.T = nprod;
+                fb.topk = 1;
+                fb.m_l_hint = m_hint_local;
+                int rc_u = fitq::fitq_experts_launch_bf16_direct(&fb, static_cast<const uint16_t*>(v.lane_latents_host),
+                                                                 d_tok, static_cast<uint16_t*>(v.outputs_ptr), d_slot, 0, stream);
+                if (rc_u != 0) throw std::runtime_error("fitq_experts_launch_bf16_direct failed rc=" + std::to_string(rc_u));
+            } else if (rc_g != 0) {
+                throw std::runtime_error("fitq_experts_launch_grouped_bf16 failed rc=" + std::to_string(rc_g));
             }
 
-            HIP_CHECK(hipStreamWaitEvent(stream, lane->latents_ready, 0));
-            k5_gather_latents_f32_from_bf16<<<unsigned(nprod), 128, 0, stream>>>(
-                static_cast<const uint16_t*>(v.lane_latents_host), d_tok, x_f32, nprod);
-
-            fitq::FitqExpertBatch fb{};
-            fb.expert_table = d_table;
-            fb.expert_index_map = nullptr;
-            fb.max_experts = 512;
-            fb.d_expert_ids = d_eids;
-            fb.x_latent = x_f32;
-            fb.y_latent_out = y_f32;
-            fb.T = nprod;
-            fb.topk = 1;
-            fb.m_l_hint = m_hint_local;
-            int rc = fitq::fitq_experts_launch(&fb, 1, 0, stream);
-            if (rc != 0) throw std::runtime_error("fitq_experts_launch failed rc=" + std::to_string(rc));
-
-            k5_scatter_f32_to_bf16<<<dim3(unsigned(nprod), unsigned(LATENT / 128)), 128, 0, stream>>>(
-                y_f32, static_cast<uint16_t*>(v.outputs_ptr), d_slot, nprod);
-            if (hipGetLastError() != hipSuccess) throw std::runtime_error("k5_scatter_f32_to_bf16 launch failed");
-
             if (v.copy) {
-                int* idx_host = hbase + 3072;
-                for (int i = 0; i < nprod; ++i) idx_host[i] = cs[size_t(i)];
                 HIP_CHECK(hipEventRecord(lane->experts_done[device], stream));
                 HIP_CHECK(hipSetDevice(m->router_device_));
                 HIP_CHECK(hipStreamWaitEvent(m->router_.stream, lane->experts_done[device], 0));
-                copy_rows<<<dim3(blocks(LATENT / 2), nprod), 256, 0, m->router_.stream>>>(
+                copy_rows<<<dim3(blocks(LATENT / 2), unsigned(nprod)), 256, 0, m->router_.stream>>>(
                     static_cast<uint16_t*>(v.outputs_ptr), lane->collected, idx_host, LATENT);
                 HIP_CHECK(hipEventRecord(m->fitq_idx_rtr_ev_[device][hslot], m->router_.stream));
                 m->fitq_idx_rtr_ok_[device][hslot] = true;
@@ -1263,12 +1433,21 @@ private:
                         std::string prefix = f + "experts." + std::to_string(expert) + ".";
                         if (fitq_layer_experts_active(b.attention)) continue;
                         int owner = fitq_active_provider() ? fitq_prov_->expert_owner_device(b.attention, expert) : source_.at(prefix + "w1.trellis").device;
-                        if (fitq_active_provider() && owner != source_.at(prefix + "w1.trellis").device) { projection_on_device(prefix, owner); }
+                        if (fitq_active_provider() && owner != source_.at(prefix + "w1.trellis").device) { projection_on_device(prefix + "w1", owner, b.attention); projection_on_device(prefix + "w2", owner, b.attention); }
                         else { projection(prefix + "w1", owner); projection(prefix + "w2", owner); }
                     }
                 }
             }
             std::cout << "loaded block " << b.id << " " << b.mixer << " " << b.ffn_type << "\n";
+        }
+        if (fitq_active_provider()) {
+            double av_gib = -1.0;
+            { std::ifstream mf("/proc/meminfo"); std::string ml; while (std::getline(mf, ml)) { if (ml.rfind("MemAvailable:", 0) == 0) { av_gib = double(std::stoull(ml.substr(13))) / 1048576.0; break; } } }
+            int prev_d = 0; (void)hipGetDevice(&prev_d);
+            std::cout << "K5_BLOCK51_HOST_MEM memavail_gib=" << av_gib;
+            for (int dd = 0; dd < 2; ++dd) { HIP_CHECK(hipSetDevice(dd)); size_t fb = 0, tb = 0; HIP_CHECK(hipMemGetInfo(&fb, &tb)); std::cout << " r9700_free_vram_gib_d" << dd << "=" << (double(fb) / double(1ULL << 30)); }
+            HIP_CHECK(hipSetDevice(prev_d));
+            std::cout << "\n";
         }
         if (!drafting_) return;
         for (const char* name : {"mtp_linear.weight", "mtp_norm_e.weight", "mtp_norm_h.weight", "mtp_norm.weight"}) r0.load(source_, name);
@@ -1702,7 +1881,7 @@ private:
         v.matrix = matrix; v.copy = copy;
         v.lane_latents_host = lane.latents.get();
         v.outputs_ptr = matrix && !copy ? static_cast<void*>(lane.collected) : static_cast<void*>(lane.expert_outputs.get());
-        K5LayerBackend kb{this, &lane, &p, 0, false};
+        K5LayerBackend kb{this, &lane, &p, 0};
         int rc = fitq::k5::dispatch_layer_experts(&kb, fitq_prov_, v);
         if (rc != 0) throw std::runtime_error("K5 FITQ2 expert format/uniformity guard rejected batch rc=" + std::to_string(rc));
         hipStream_t qstream = expert_queues_[device].stream;

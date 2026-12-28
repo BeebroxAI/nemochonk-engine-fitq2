@@ -159,6 +159,16 @@ struct FitqDeviceActA8 {
 // Returns 0 on success, nonzero on invalid args/launch config error (does NOT call hipDeviceSynchronize internally unless flag set).
 extern "C" int fitq_linear_launch(const FitqDeviceLinear* dl, int use_a8, FitqDeviceActA8 act_a8,
                                   const float* x_f32_rot, int T, float* y_out, int sync_after, hipStream_t stream);
+// pre-bind K3 GEMV K-split partial buffer (preallocated during loading) for (dev, stream).
+// Rejects sharing the same ks_ws pointer across two different streams on the same device (returns -2).
+extern "C" int fitq_ks_ws_bind(int dev, hipStream_t stream, void* ks_ws_ptr);
+extern "C" void fitq_ks_ws_unbind_all();
+extern "C" int fitq_experts_bind_device_workspaces(int dev, uintptr_t expert_slab_base, uint64_t expert_slab_bytes,
+                                                   const uint64_t* four_offsets);
+extern "C" void fitq_experts_unbind_all_workspaces();
+extern "C" int fitq_experts_preallocate_standalone_ws(int dev, uint64_t min_free_vram_bytes, uint64_t min_host_avail_bytes);
+extern "C" int fitq_experts_ws_slot_info(int dev, uint64_t* exp0, uint64_t* grp0, uint64_t* exp1, uint64_t* grp1, uint64_t* max_buf_bytes);
+extern "C" void fitq_experts_set_grouped_threshold(int min_products);
 
 // K4 routed expert POD (all device pointers). Each product p in [0, T*topk) routes token (p / topk) to expert expert_ids[p],
 // with expert weight matrices gate_up (N = M_l rows, K = 1536 latent input) and down (N_out = 1536, K = M_l).
@@ -181,5 +191,16 @@ struct FitqExpertBatch {
 // h = gate_up(x_rot) in rotated intermediate basis -> output_unrotate via gate_up s_out/rot_out? NOTE for expert feed-forward:
 // reference contract in SPEC_K1_K4.md section K4 (read before implementing!). Returns 0 ok, nonzero on error.
 extern "C" int fitq_experts_launch(const FitqExpertBatch* batch, int use_a8, int sync_after, hipStream_t stream);
+// ungrouped small-P path with direct bf16 token-latent read and direct bf16 output scatter
+// (skips separate k5_gather/k5_scatter kernels while preserving exact ungrouped A8 codes and epilogue math).
+extern "C" int fitq_experts_launch_bf16_direct(const FitqExpertBatch* batch, const uint16_t* x_bf16, const int* d_tok_map,
+                                              uint16_t* y_bf16_out, const int* d_slot_map, int sync_after, hipStream_t stream);
+extern "C" int fitq_experts_will_use_grouped(int nprod, int use_a8);
+// group-first engine entry: groups ALL P=T*topk products once (no 1024-product pre-split), reads bf16 token
+// latents via d_tok_map[orig_p] and scatters bf16 results directly to y_bf16_out[d_slot_map[orig_p]] with identical float epilogue
+// values + identical __float2bfloat16 rounding. Returns -6 if grouped path not selected (caller runs ungrouped small-P fallback);
+// returns -4 if a second expert stream on the same device tries to use workspaces (1 preallocated expert slot per device).
+extern "C" int fitq_experts_launch_grouped_bf16(const FitqExpertBatch* batch, const uint16_t* x_bf16, const int* d_tok_map,
+                                                uint16_t* y_bf16_out, const int* d_slot_map, int sync_after, hipStream_t stream);
 
 }  // namespace fitq

@@ -58,6 +58,7 @@ for output, sources in [
     ("dense_ffn_test", ["src/dense_ffn_test.hip", "src/exl3.hip"]),
     ("full_model", ["src/full_model.hip", "src/exl3.hip", "src/gdp_decode.hip", *fitq2_sources]),
     ("libnemochonk.so", ["src/full_model.hip", "src/exl3.hip", "src/gdp_decode.hip", *fitq2_sources]),
+    ("fitq2_prompt_bench", ["tests/fitq2_prompt_bench.hip", *fitq2_sources]),
     ("topology", ["src/topology.cpp"]),
     ("peer_copy_check", ["tests/peer_copy_check.cpp"]),
 ]:

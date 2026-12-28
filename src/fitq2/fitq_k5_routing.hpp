@@ -1,6 +1,6 @@
 #pragma once
 // K5c shared format-routing logic (header-only templates so the EXACT same code is exercised by host CallTrace tests
-// and instantiated with the real engine backend inside src/full_model.hip).
+// and instantiated with the real engine backend inside engine_patch/full_model_k5.hip).
 // Rules:
 // - Format fixed per MoE layer (moe_layer_format from config/provider); never mix EXL3 and FITQ2 in one expert batch.
 // - With null provider (or EXL3-format layer), original EXL3 calls and arguments execute unchanged.
@@ -56,7 +56,7 @@ inline std::vector<std::pair<int, int>> plan_token_subbatches(int T, int topk) {
     return out;
 }
 
-constexpr int K5_ROUTING_PRODUCT_CHUNK = 128;
+constexpr int K5_ROUTING_PRODUCT_CHUNK = 10240;
 
 
 struct LayerExpertLaunchView {

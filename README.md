@@ -2,12 +2,28 @@
 
 This is [nemochonk-engine](https://github.com/BeebroxAI/nemochonk-engine) P45 with support for FITQ2 weights.
 
-> **Experimental.** As of 26 December 2026 the engine builds and its FITQ2 kernels passed separate tests, but the full model has not yet run with
-> FITQ2 on the R9700s. There are no FITQ2 speed or accuracy results yet. All figures below are from the EXL3 engine.
+> **Experimental, and slower than the original.** The full model runs with FITQ2 on the machine described below, but EXL3 is still faster, most of
+> all at reading prompts. Use this fork to try the FITQ2 weights or to work on the kernels.
+
+Tokens per second on that machine, 27 and 28 December 2026:
+
+| | EXL3 | FITQ2 |
+|---|---:|---:|
+| Prompt of about 128 tokens | 261 | 221 |
+| Prompt of about 1,024 tokens | 766 | 534 |
+| Prompt of about 4,096 tokens | 979 | 641 |
+| Prompt of about 8,192 tokens | 914 | 654 |
+| One chat | 59.9 | 51.4 |
+| Two chats together | 73.3 | 72.0 |
+
+Medians of three prompts and means of three answers. The runs were made at different times, not alternating.
+
+Accuracy of this mix has only been compared with the original model on one prompt, with an earlier build: the mean KL divergence was 0.0058, against
+0.0149 for EXL3. One prompt is too little to call it more accurate.
 
 ## FITQ2
 
-It runs as a hybrid: 25 of the 36 expert layers and 413 other matrices come from the 3.5-bit FITQ2 files, the other 11 expert layers stay in 3.0-bit EXL3.
+It runs as a hybrid: 24 of the 36 expert layers and 413 other matrices come from the 3.5-bit FITQ2 files, the other 12 expert layers stay in 3.0-bit EXL3.
 That is what fits into the memory of these three GPUs with 1,048,576 positions. **Both sets of model files are needed.**
 
 The FITQ2 files are [Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw)
@@ -30,7 +46,8 @@ Without `K5_PLAN_JSON` the engine uses only the EXL3 files, like the original.
 | `full/fitq2-plan.json` | which layers stay in EXL3 and which GPU holds each expert |
 | `full/fitq2-data.json` | sizes and offsets of the FITQ2 tensors for that plan |
 
-There is no release archive of this fork. The tests of the FITQ2 kernels are not included, because they need extracts of the model files.
+`build/fitq2_prompt_bench` compares the matrix kernels with a slow reference on random weights and prints their times. The other FITQ2 tests need
+extracts of the model files and are not included. There is no release archive of this fork.
 
 The rest of this page describes the original engine.
 

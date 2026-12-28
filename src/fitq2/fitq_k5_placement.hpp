@@ -310,23 +310,32 @@ inline uint64_t ws_align256(uint64_t x) { return (x + 255ull) & ~255ull; }
 // Canonical workspace layout shared by placement budget and runtime kernel pointer offsets.
 // Linear regions are sized for one linear slice of T_slice tokens (runtime linear loop always slices to <= T_slice).
 struct K5WsOffsets {
+    // Piece A (contiguous main WS slab, offsets relative to Piece A base):
     uint64_t exp_xf32 = 0, exp_yf32 = 0, exp_eids = 0, exp_tok = 0, exp_slot = 0, exp_table = 0, exp_end = 0;
     uint64_t x_rot = 0, q8 = 0, sx = 0, cb8 = 0, sin_f32 = 0, y_f32 = 0, y_bf16 = 0, total_used = 0;
     uint64_t hx_rot = 0, hq8 = 0, hsx = 0, hcb8 = 0, hsin = 0;  // dedicated head-only activation scratch
+    uint64_t ks_ws = 0, hks_ws = 0;          // K3 GEMV K-split partials: slot 0 (router/main stream) vs slot 1 (head stream)
+    uint64_t hy_f32 = 0, hy_bf16 = 0;        // head-only bf16 output conversion scratch (disjoint from slot 0)
+    uint64_t main_slab_used = 0, expert_slab_used = 0;
+    // Piece B (contiguous expert scratch slab, offsets relative to Piece B base): 1 stream slot x (ExpWS, GrpWS); slot-1 fields zeroed
+    uint64_t ew_exp_off[2] = {0, 0}, ew_grp_off[2] = {0, 0};
 };
 inline K5WsOffsets compute_k5_ws_offsets(uint64_t max_nonexp_K, uint64_t max_bf16_N, uint64_t T_slice,
                                         uint64_t P_call, uint64_t sizeof_pair_pod) {
     K5WsOffsets o;
     uint64_t c = 0;
     auto take = [&](uint64_t bytes) { c = ws_align256(c); uint64_t off = c; c += bytes; return off; };
-    o.exp_xf32 = take(P_call * 1536ull * 4ull);
-    o.exp_yf32 = take(P_call * 1536ull * 4ull);
-    o.exp_eids = take(P_call * 4ull);
-    o.exp_tok = take(P_call * 4ull);
-    o.exp_slot = take(P_call * 4ull);
+    const uint64_t P_f32 = std::max<uint64_t>(P_call, uint64_t(k5::K5_EXP_STAGE_PRODUCTS));
+    const uint64_t P_idx = std::max<uint64_t>(P_call, uint64_t(k5::K5_EXP_IDX_CAP));
+    o.exp_xf32 = take(P_f32 * 1536ull * 4ull);
+    o.exp_yf32 = take(P_f32 * 1536ull * 4ull);
+    o.exp_eids = take(P_idx * 4ull);
+    o.exp_tok = take(P_idx * 4ull);
+    o.exp_slot = take(P_idx * 4ull);
     o.exp_table = take(512ull * sizeof_pair_pod);
     o.exp_end = c;
     if (max_nonexp_K > 0) {
+        // K3 linear slot 0 (router / main stream):
         o.x_rot = take(T_slice * max_nonexp_K * 4ull);
         o.q8 = take(T_slice * max_nonexp_K * 1ull);
         o.sx = take(T_slice * (max_nonexp_K / 128ull) * 4ull);
@@ -334,15 +343,24 @@ inline K5WsOffsets compute_k5_ws_offsets(uint64_t max_nonexp_K, uint64_t max_bf1
         o.sin_f32 = take(max_nonexp_K * 4ull);
         o.y_f32 = max_bf16_N > 0 ? take(T_slice * max_bf16_N * 4ull) : 0;
         o.y_bf16 = max_bf16_N > 0 ? take(T_slice * max_bf16_N * 2ull) : 0;
-    }
-    if (max_nonexp_K > 0) {
+        o.ks_ws = take(k3_ks_ws_bytes());
+        // K3 linear slot 1 (head stream): completely disjoint activation, output, and ks_ws scratch:
         o.hx_rot = take(T_slice * max_nonexp_K * 4ull);
         o.hq8 = take(T_slice * max_nonexp_K * 1ull);
         o.hsx = take(T_slice * (max_nonexp_K / 128ull) * 4ull);
         o.hcb8 = take(T_slice * (max_nonexp_K / 128ull) * 4ull);
         o.hsin = take(max_nonexp_K * 4ull);
+        o.hy_f32 = max_bf16_N > 0 ? take(T_slice * max_bf16_N * 4ull) : 0;
+        o.hy_bf16 = max_bf16_N > 0 ? take(T_slice * max_bf16_N * 2ull) : 0;
+        o.hks_ws = take(k3_ks_ws_bytes());
     }
-    o.total_used = c;
+    o.main_slab_used = c;
+
+    uint64_t ew4[4] = {0, 0, 0, 0};
+    o.expert_slab_used = k5_expert_scratch_piece_offsets(ew4);
+    o.ew_exp_off[0] = ew4[0]; o.ew_grp_off[0] = ew4[1];
+    o.ew_exp_off[1] = ew4[2]; o.ew_grp_off[1] = ew4[3];
+    o.total_used = o.main_slab_used + o.expert_slab_used;
     return o;
 }
 
@@ -353,14 +371,12 @@ inline uint64_t k5_nonexp_act_workspace_bytes(uint64_t T_slice, uint64_t K, uint
 }
 constexpr int K5_EXPERT_CALL_PRODUCTS = 256;
 inline uint64_t k5_expert_staging_workspace_bytes(uint64_t P_call, uint64_t sizeof_pair_pod) {
-    return compute_k5_ws_offsets(0, 0, 1, P_call, sizeof_pair_pod).total_used;
+    return compute_k5_ws_offsets(0, 0, 1, P_call, sizeof_pair_pod).exp_end;
 }
 inline uint64_t k5_device_runtime_workspace_bytes(int dev, uint64_t max_nonexp_K, uint64_t max_bf16_N,
                                                  uint64_t T_slice, uint64_t P_call, uint64_t sizeof_pair_pod) {
     (void)dev;
-    uint64_t k4_ws = k4_expert_workspace_bytes(K4_SUBBATCH_PRODUCT_CAP);
-    uint64_t ws_layout = compute_k5_ws_offsets(max_nonexp_K, max_bf16_N, T_slice, P_call, sizeof_pair_pod).total_used;
-    return k4_ws + ws_layout;
+    return compute_k5_ws_offsets(max_nonexp_K, max_bf16_N, T_slice, P_call, sizeof_pair_pod).total_used;
 }
 
 struct K5SlabMember {
@@ -393,6 +409,9 @@ struct K5SetPlan {
     std::array<uint64_t, 3> exl3_expert_bytes{0, 0, 0}, expert_total_bytes{0, 0, 0};
     std::array<uint64_t, 3> nonexp_after_bytes{0, 0, 0}, total_vram_after_bytes{0, 0, 0}, free_vram_after_bytes{0, 0, 0};
     std::array<uint64_t, 3> fitq_runtime_ws_bytes{0, 0, 0};
+    std::array<uint64_t, 3> ws_main_slab_bytes{0, 0, 0}, ws_expert_slab_bytes{0, 0, 0};
+    std::array<int64_t, 3> new_ws_delta_bytes{0, 0, 0};
+    uint64_t pair_pod_bytes = 0;
     std::array<uint64_t, 3> exl3_replaced_nonexp_bytes{0, 0, 0};
     std::array<uint64_t, 3> max_nonexp_k_dev{0, 0, 0}, max_nonexp_n_dev{0, 0, 0}, max_bf16_n_dev{0, 0, 0};
     std::array<int64_t, 3> caps_bytes{0, 0, 0};
@@ -408,13 +427,14 @@ struct K5SetPlan {
 inline K5SetPlan build_set_plan(const K5Data& data, const std::vector<int>& S_exl3_layers, int64_t halo_cap_bytes,
                                 const std::vector<uint64_t>& routes_counts, const std::vector<int>& routes_tokens,
                                 uint64_t T_slice, uint64_t sizeof_pair_pod,
-                                uint64_t ws_cap_per_device_bytes, uint64_t halo_ws_plus_staging_cap_bytes, uint64_t pinned_staging_bytes,
+                                uint64_t ws_cap_per_device_bytes, int64_t halo_ws_plus_staging_cap_bytes, uint64_t pinned_staging_bytes,
                                 bool store_members) {
     K5SetPlan out;
+    if (halo_ws_plus_staging_cap_bytes < 0 || halo_cap_bytes <= 0) { out.fit_ok = false; return out; }
     out.exl3_moe_layers = S_exl3_layers;
     std::sort(out.exl3_moe_layers.begin(), out.exl3_moe_layers.end());
     std::set<int> Sset(out.exl3_moe_layers.begin(), out.exl3_moe_layers.end());
-    out.caps_bytes = {data.caps_expert_bytes[0], data.caps_expert_bytes[1], halo_cap_bytes};
+    out.pair_pod_bytes = sizeof_pair_pod;
     out.halo_ws_plus_staging_cap_bytes = halo_ws_plus_staging_cap_bytes;
 
     for (const auto& it : data.nonexp_items) {
@@ -426,6 +446,19 @@ inline K5SetPlan build_set_plan(const K5Data& data, const std::vector<int>& S_ex
             }
         }
     }
+    // lower each R9700 expert cap by the exact new runtime WS bytes added on that card.
+    for (int d = 0; d < 3; ++d) {
+        K5WsOffsets wsd = compute_k5_ws_offsets(out.max_nonexp_k_dev[size_t(d)], out.max_bf16_n_dev[size_t(d)],
+                                                T_slice, K5_EXPERT_CALL_PRODUCTS, sizeof_pair_pod);
+        out.ws_main_slab_bytes[size_t(d)] = wsd.main_slab_used;
+        out.ws_expert_slab_bytes[size_t(d)] = wsd.expert_slab_used;
+        uint64_t ws = wsd.total_used;
+        uint64_t lws = k5_legacy_runtime_ws_bytes(out.max_nonexp_k_dev[size_t(d)], out.max_bf16_n_dev[size_t(d)],
+                                                  T_slice, K5_EXPERT_CALL_PRODUCTS, sizeof_pair_pod);
+        out.new_ws_delta_bytes[size_t(d)] = int64_t(ws) - int64_t(lws);
+    }
+    out.caps_bytes = {data.caps_expert_bytes[0] - out.new_ws_delta_bytes[0],
+                      data.caps_expert_bytes[1] - out.new_ws_delta_bytes[1], halo_cap_bytes};
 
     const size_t NL = data.moe_layers.size();
     std::vector<int64_t> mixed(NL * 512);
