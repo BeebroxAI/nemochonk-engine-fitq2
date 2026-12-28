@@ -953,12 +953,12 @@ static bool prefers_direct() {
     return hipGetDevice(&d) == hipSuccess && d < int(gfx12.size()) && gfx12[d];
 }
 
-// How many launches share the input columns of a small step. Their partial sums stay within k3_ks_ws_bytes() per matrix.
-static int gemv_splits(const FitqDeviceLinear& dl, int T) {
+// How many launches share the input columns of a small step. The same for every number of tokens, because the order of the
+// additions is part of the result. The partial sums stay within k3_ks_ws_bytes() per matrix.
+static int gemv_splits(const FitqDeviceLinear& dl) {
     const int blocks = (dl.N + 255) / 256;
     int ks = 1;
     while (ks < 16 && blocks * ks < 128) ks <<= 1;
-    while (ks > 1 && size_t(dl.N) * T * ks * sizeof(float) > k3_ks_ws_bytes()) ks >>= 1;
     return ks;
 }
 static void launch_gemv(const FitqDeviceLinear& dl, const FitqDeviceActA8& act, int T, int splits, float* y, float* partial, hipStream_t stream) {
@@ -982,7 +982,7 @@ static int launch_common(const FitqDeviceLinear* dl, int use_a8, FitqDeviceActA8
     int splits = 1;
     if (use_a8 && fast && (dl->K >> 7) <= 256) {
         if (T <= 4) {  // Two chats with drafts take steps of 3 and 4 tokens.
-            const int ks = gemv_splits(*dl, T);
+            const int ks = gemv_splits(*dl);
             float* ks_buf = lookup_ks_ws(stream);
             if (ks > 1 && !ks_buf) return -23;  // caller must pre-bind ks_ws during loading via fitq_ks_ws_bind
             launch_gemv(*dl, act_a8, T, ks, y_out, ks_buf, stream);
@@ -1063,7 +1063,7 @@ extern "C" int fitq_linear_launch_fan(const FitqDeviceLinear* const* dls, float*
     int blocks = 0;
     for (int i = 0; i < n; ++i) {
         const FitqDeviceLinear& dl = *dls[i];
-        const int splits = gemv_splits(dl, T);
+        const int splits = gemv_splits(dl);
         launch_gemv(dl, act_a8, T, splits, ys[i], partial, stream);
         fan.part[i] = {splits > 1 ? partial : ys[i], ys[i], dl.s_out_pm1, dl.s_out_bits, splits, dl.N, T * (dl.N / 128)};
         blocks += fan.part[i].blocks;

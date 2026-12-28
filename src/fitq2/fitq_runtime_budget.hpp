@@ -61,9 +61,8 @@ constexpr int K5_EXP_WS_SLOTS = 1;           // engine has ONE expert stream per
 
 inline uint64_t ws_b_al256(uint64_t x) { return (x + 255ull) & ~255ull; }
 
-// K3 GEMV K-split partial buffer: worst case ks*nb_blocks <= 240 (loop `ks<16 && nb_blocks*ks<128`), so
-// ks*N*T <= 240*256*2 = 122,880 floats = 491,520 B for T<=2; allocate 512 KiB per stream slot.
-inline uint64_t k3_ks_ws_bytes() { return 524288ull; }
+// Partial sums of a small step (up to 4 tokens) of one matrix: splits * blocks of 256 rows stay below 256, so 256 * 256 * 4 floats hold them.
+inline uint64_t k3_ks_ws_bytes() { return 1048576ull; }
 // Matrices of one input run as a fan and keep their partial sums side by side.
 constexpr int K3_MAX_FAN = 4;
 inline uint64_t k3_ks_ws_alloc_bytes() { return K3_MAX_FAN * k3_ks_ws_bytes(); }

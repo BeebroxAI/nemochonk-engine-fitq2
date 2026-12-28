@@ -31,9 +31,9 @@
 #include "mtp.hip"
 #include "router_fast.hip"
 
-extern "C" void nemochonk_gdp_tokens(hipStream_t, int, float*, float*, float*,
+extern "C" void nemochonk_gdp_drafts(hipStream_t, int, float*, float*, float*,
     const float*, const float*, const float*, const uint16_t*, const uint16_t*, const uint16_t*,
-    const uint16_t*, const uint16_t*, const uint16_t*, float*, float*, float*, float*, float*, float*, ptrdiff_t);
+    const uint16_t*, const uint16_t*, const uint16_t*, float*, float*, float*, float*, float*, float*, ptrdiff_t, ptrdiff_t);
 
 #ifdef K5_LOAD_SIM
 static uint64_t g_sim_host_avail_override = 0;
@@ -162,6 +162,30 @@ __global__ __launch_bounds__(256) void k5_f32_to_bf16_rne(const float* __restric
     dst[i] = __bfloat16_as_ushort(__float2bfloat16(src[i]));
 }
 
+// The largest logit of a group and the sum of exp(logit - largest) over it.
+struct Mass { float top, sum; };
+__global__ __launch_bounds__(256) void softmax_mass(const float* logits, int n, Mass* result) {
+    __shared__ float values[256];
+    const int share = n / gridDim.x, begin = blockIdx.x * share;
+    float top = -INFINITY, sum = 0;
+    for (int i = begin + threadIdx.x; i < begin + share; i += 256) top = fmaxf(top, logits[i]);
+    values[threadIdx.x] = top;
+    __syncthreads();
+    for (int width = 128; width; width >>= 1) {
+        if (threadIdx.x < width) values[threadIdx.x] = fmaxf(values[threadIdx.x], values[threadIdx.x + width]);
+        __syncthreads();
+    }
+    top = values[0];
+    __syncthreads();
+    for (int i = begin + threadIdx.x; i < begin + share; i += 256) sum += expf(logits[i] - top);
+    values[threadIdx.x] = sum;
+    __syncthreads();
+    for (int width = 128; width; width >>= 1) {
+        if (threadIdx.x < width) values[threadIdx.x] += values[threadIdx.x + width];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) result[blockIdx.x] = {top, values[0]};
+}
 struct Sampling { float temperature = 0, top_p = 1, min_p = 0; uint64_t seed = 0; };  // Temperature 0 is greedy.
 // Draws from the smallest set of most likely tokens whose probability reaches
 // top_p, without those less than min_p times as likely as the first.
@@ -404,6 +428,10 @@ public:
             int row = 0;
             for (Session& s : sessions_) {
                 if (&s != &chosen && !together) continue;
+                if (together && s.picks > PICKS) {
+                    s.picks = PICKS;
+                    --s.outcome.drafted;
+                }
                 parts.push_back({&s, s.tokens, row, s.picks, int(s.cached.size())});
                 row += s.picks;
             }
@@ -517,7 +545,9 @@ private:
     static constexpr int EXPERT_SLICE = 128 * 5;  // products per expert launch slice, a multiple of the largest matrix size
     static constexpr int SCORE_TOKENS = 64;  // tokens per index score slice
     static constexpr int TOPK_ALONE = 32768;  // most positions select_topk handles without the tiled launches
-    static constexpr int PICKS = 2;  // rows of logits a call can leave: one draft and the token before it
+    static constexpr int PICKS = 2;  // rows of logits per chat when both generate: one draft and the token before it
+    static constexpr int MAX_PICKS = 3;  // of a chat that generates alone
+    static_assert(MAX_PICKS <= 2 * PICKS);  // the buffers have rows for two chats
     static constexpr const char* TOKEN_TABLE = "tok_embeddings.weight";  // in host memory, whatever the manifest says
     struct Snapshot { int position = -1; uint64_t used = 0; char* state = nullptr; };
     // A chat with its cached state and, while `running`, its request. Between
@@ -537,7 +567,7 @@ private:
         Request request;
         int common = 0;    // tokens the prompt shares with what was cached before
         int produced = 0;  // tokens generated so far
-        int tokens[PICKS] = {}, picks = 0;  // for the next generation step
+        int tokens[MAX_PICKS] = {}, picks = 0;  // for the next generation step
         double seconds = 0;  // had by this request; starts level with the other session's
         std::mt19937_64 random;
         Outcome outcome{};
@@ -557,6 +587,7 @@ private:
     uint64_t clock_ = 0;
     char* gdp_state_ = nullptr;  // of each session
     size_t gdp_state_bytes_ = 0;
+    char* before_two_drafts_ = nullptr;  // only one chat at a time drafts two tokens
 
     int position() const { return session_->cached.size(); }
     // Moves the first `count` DSA rows from row `base` on to row 0.
@@ -592,12 +623,13 @@ private:
     const char* pick_tokens(const Part& part, const Step& step) {
         Session& s = *session_;
         const int max_tokens = s.request.count + 1;
-        // The call left `picks` rows of logits. With two, its second token was a
-        // draft: it counts only if the first row picks that very token, so drafts
-        // never change what is generated.
+        // The call left `picks` rows of logits; its tokens after the first were
+        // drafts. A draft counts only if the row before it picks that very token,
+        // so drafts never change what is generated.
         for (int row = 0;; ++row) {
             const int next = next_token(part.row + row, s.request.sampling, s.random);
-            const bool drafted = row + 1 < s.picks, confirmed = drafted && next == s.cached.back();
+            const int drafts = s.picks - 1 - row;  // not judged yet
+            const bool confirmed = drafts && next == s.cached[position() - drafts];
             s.outcome.accepted += confirmed;
             s.outcome.last = next;
             const int count = ++s.produced == 1 ? part.count : 1;
@@ -606,24 +638,36 @@ private:
             if (next == EOS && s.produced > s.request.min_tokens) end = "stop";
             else if (s.produced == max_tokens) end = "length";
             if (confirmed && !end) continue;
-            if (drafted) drop_last_token();
+            if (drafts) drop_drafts(drafts);
             // Every token still cached from the last call has its successor now.
-            const int known = part.count - (drafted ? 1 : 0);
+            const int known = part.count - drafts;
             if (drafting_) add_draft_rows(*last_lane_, part.row, part.position, known, next);
             if (end) return end;
             s.tokens[0] = next;
-            s.picks = drafting_ ? batch_size(std::min(PICKS, max_tokens - s.produced)) : 1;
+            const bool alone = std::none_of(sessions_.begin(), sessions_.end(), [&](const Session& o) { return &o != &s && o.running && !o.cancelled && o.generating(); });
+            const int most = drafting_ ? batch_size(std::min(alone ? most_picks_ : PICKS, max_tokens - s.produced)) : 1;
+            s.picks = std::min(most, PICKS);
             if (s.picks > 1) {
-                s.tokens[1] = draft(part.row, known);
+                double sure = 1;
+                s.tokens[1] = draft(part.row, known, most > PICKS ? &sure : nullptr);
                 ++s.outcome.drafted;
+                if (most > PICKS && sure >= second_draft_from_) {
+                    double second = 1;
+                    s.tokens[2] = draft_deeper(part.row, s.tokens[1], &second);
+                    if (sure * second >= third_row_from_) {
+                        s.picks = MAX_PICKS;
+                        ++s.outcome.drafted;
+                    }
+                }
             }
             return nullptr;
         }
     }
-    // Undoes the draft that ended session_'s part of the last call.
-    void drop_last_token() {
-        session_->cached.pop_back();
-        HIP_CHECK(hipMemcpyAsync(session_->gdp_state, session_->before_draft, gdp_state_bytes_, hipMemcpyDeviceToDevice, trunk_.stream));
+    // Undoes the last one or two drafts of session_'s part of the last call.
+    void drop_drafts(int count) {
+        session_->cached.resize(session_->cached.size() - count);
+        const char* before = count == 1 ? session_->before_draft : before_two_drafts_;
+        HIP_CHECK(hipMemcpyAsync(session_->gdp_state, before, gdp_state_bytes_, hipMemcpyDeviceToDevice, trunk_.stream));
     }
     struct Lane;
     // Stores the drafter's rows of `count` cached tokens from `first` on, which
@@ -643,13 +687,49 @@ private:
         for (int i = 0; i < count; ++i) std::copy_n(table + size_t(tokens[i]) * H, H, rows + size_t(i) * H);
     }
     // Drafts the token after the one that add_draft_rows got with `count` rows.
-    // Overwrites `row` of head_input_ and of the logits.
-    int draft(int row, int count) {
+    // Overwrites `row` of head_input_ and of the logits. `sure`: the drafter's
+    // probability for its token.
+    int draft(int row, int count, double* sure) {
         std::mt19937_64 unused;
         float* hidden = head_input_ + size_t(row) * H;
         draft_last(session_->drafter, trunk_.stream, trunk_.scratch, position() - count, count, hidden);
         compute_logits(hidden, row, 1);
-        return next_token(row, {}, unused);
+        if (sure) launch_mass(row);
+        const int token = next_token(row, {}, unused);
+        if (sure) *sure = top_probability();
+        return token;
+    }
+    // Drafts the token after `drafted`, which draft() just returned for the same
+    // row. The next step's add_draft_rows writes this drafter row again.
+    int draft_deeper(int row, int drafted, double* sure) {
+        uint16_t* embedding = last_lane_->draft_embeddings.get() + size_t(row) * H;
+        copy_embeddings(&drafted, 1, embedding);  // draft() has waited for the last reader
+        draft_rows(session_->drafter, trunk_.stream, embedding, head_input_ + size_t(row) * H, position(), 1);
+        std::mt19937_64 unused;
+        float* hidden = head_input_ + size_t(row) * H;
+        draft_last(session_->drafter, trunk_.stream, trunk_.scratch, position(), 1, hidden);
+        compute_logits(hidden, row, 1);
+        launch_mass(row);
+        const int token = next_token(row, {}, unused);
+        *sure = top_probability();
+        return token;
+    }
+    void launch_mass(int row) {
+        constexpr int GROUP_COLS = VOCAB / ARGMAX_GROUPS;
+        for (const HeadShare& share : head_) {
+            const int cols = share.view.cols;
+            HIP_CHECK(hipSetDevice(share.device));
+            softmax_mass<<<cols / GROUP_COLS, 256, 0, share.queue->stream>>>(share.logits + size_t(row) * cols, cols, masses_.get() + share.first / GROUP_COLS);
+        }
+        HIP_CHECK(hipSetDevice(0));
+    }
+    // Of the row launch_mass read, once its streams are done.
+    double top_probability() const {
+        float top = -INFINITY;
+        double sum = 0;
+        for (int i = 0; i < ARGMAX_GROUPS; ++i) top = std::max(top, masses_[i].top);
+        for (int i = 0; i < ARGMAX_GROUPS; ++i) sum += masses_[i].sum * std::exp(double(masses_[i].top - top));
+        return 1 / sum;
     }
     // Goes back to the latest known state at or before `limit`, given that the
     // first `common` cached tokens are still wanted. Returns its position.
@@ -729,7 +809,7 @@ private:
         return last;
     }
     // Runs the generation steps in `parts`, `count` tokens in total, in a single
-    // call. Leaves the logits after each token, and what drop_last_token needs
+    // call. Leaves the logits after each token, and what drop_drafts needs
     // for the parts with a draft.
     void run_tokens(std::span<const Part> parts, int count) {
         Lane& lane = lanes_[0];
@@ -832,6 +912,10 @@ private:
         return best_pick(picks_.get(), ARGMAX_GROUPS);
     }
     const bool profile_ = getenv("PROFILE_BLOCKS") != nullptr;
+    // DRAFTS=1 never drafts a second token. The others are the least probabilities, in percent, of the first draft to
+    // try a second one, and of both together to use it.
+    const int most_picks_ = 1 + std::clamp(env_int("DRAFTS", 2), 1, MAX_PICKS - 1);
+    const double second_draft_from_ = env_int("DRAFT_SECOND_FROM", 70) / 100.0, third_row_from_ = env_int("DRAFT_BOTH_FROM", 40) / 100.0;
     const char* const logits_out_ = getenv("LOGITS_OUT");
     const char* const dump_gdp_ = getenv("DUMP_GDP");
     const char* const dump_attention_ = getenv("DUMP_ATTENTION_STREAMS");
@@ -945,6 +1029,7 @@ private:
     float *normed_, *head_input_, *update_;
     static constexpr int ARGMAX_GROUPS = 64;
     HostBuffer<Pick> picks_;
+    HostBuffer<Mass> masses_;
     float *qkv_, *q_norm_, *iq_, *kw_, *ik_, *index_weights_, *scores_, *q_scales_, *attention_, *attention_weights_, *attention_totals_;
     unsigned char* index_q_;
     int *selected_, *topk_counts_, *topk_histogram_;
@@ -1582,6 +1667,7 @@ private:
         HIP_CHECK(hipSetDevice(0));
         head_input_ready_ = event();
         picks_ = host_buffer<Pick>(ARGMAX_GROUPS);
+        masses_ = host_buffer<Mass>(ARGMAX_GROUPS);
         qkv_ = r0.buffer("qkv", T * (Q + 2 * KV));
         selected_ = reinterpret_cast<int*>(r0.buffer("selected", T * TOPK));
         q_norm_ = r0.buffer("q_norm", T * H);
@@ -1592,11 +1678,12 @@ private:
         constexpr size_t GDP_STATE = (5120 + 15360 + 7680) * 4 + 40 * 64 * 128;
         const size_t gdp_state = std::count_if(blocks_.begin(), blocks_.end(), [](const Block& b) { return b.mixer == "gdp"; }) * GDP_STATE;
         gdp_state_bytes_ = gdp_state * sizeof(float);
-        // A generation step scores at most PICKS tokens at once. The states before
+        // A generation step scores at most MAX_PICKS tokens at once. The states before
         // its drafts are in the rows behind them, which only prompts use.
-        const size_t step_scores = size_t(PICKS) * max_seq_;
+        const size_t step_scores = size_t(MAX_PICKS) * max_seq_;
         scores_ = r0.buffer("scores", std::max(size_t(std::min(T, SCORE_TOKENS)) * max_seq_,
-                                               drafting_ ? step_scores + sessions_.size() * gdp_state : 0));
+                                               drafting_ ? step_scores + (sessions_.size() + 1) * gdp_state : 0));
+        if (drafting_) before_two_drafts_ = reinterpret_cast<char*>(scores_ + step_scores + sessions_.size() * gdp_state);
         topk_offsets_ = reinterpret_cast<uint16_t*>(r0.buffer("topk_offsets", (size_t(std::min(T, SCORE_TOKENS)) * max_seq_ + 1) / 2));
         topk_counts_ = reinterpret_cast<int*>(r0.buffer("topk_counts", std::min(T, SCORE_TOKENS) * (max_seq_ / TOPK_TILE + 1)));
         topk_histogram_ = reinterpret_cast<int*>(r0.buffer("topk_histogram", std::min(T, SCORE_TOKENS) * TOPK_BINS));
@@ -2023,10 +2110,12 @@ private:
                 const GdpState& state = p.gdp_state;
                 const ptrdiff_t checkpoint =
                     drafts && part.count > 1 ? reinterpret_cast<float*>(s.before_draft) - reinterpret_cast<float*>(s.gdp_state) : 0;
-                nemochonk_gdp_tokens(stream, part.count, gq_ + row * 5120, gk_ + row * 15360, gv_ + row * 7680, decay_ + row * 40,
+                const ptrdiff_t earlier =
+                    drafts && part.count > 2 ? reinterpret_cast<float*>(before_two_drafts_) - reinterpret_cast<float*>(s.gdp_state) : 0;
+                nemochonk_gdp_drafts(stream, part.count, gq_ + row * 5120, gk_ + row * 15360, gv_ + row * 7680, decay_ + row * 40,
                                      beta_ + row * 120, gdp_gate_ + row * 2560, p.q_conv, p.k_conv, p.v_conv, p.a_log, p.dt_bias,
                                      p.o_norm, state.q_conv + own, state.k_conv + own, state.v_conv + own, state.recurrent + own,
-                                     gdp_output_ + row * 2560, gdp_gated_ + row * 2560, checkpoint);
+                                     gdp_output_ + row * 2560, gdp_gated_ + row * 2560, checkpoint, earlier);
             }
             linear(trunk_, p.wo, tokens, gdp_gated_, update_);
             if (dump_gdp_) HIP_CHECK(hipMemcpyAsync(debug_mixer_, update_, H * sizeof(float), hipMemcpyDeviceToDevice, stream));
@@ -2079,10 +2168,12 @@ private:
                 const GdpState& state = p.gdp_state;
                 const ptrdiff_t checkpoint =
                     drafts && part.count > 1 ? reinterpret_cast<float*>(s.before_draft) - reinterpret_cast<float*>(s.gdp_state) : 0;
-                nemochonk_gdp_tokens(stream, part.count, gq_ + row * 5120, gk_ + row * 15360, gv_ + row * 7680, decay_ + row * 40,
+                const ptrdiff_t earlier =
+                    drafts && part.count > 2 ? reinterpret_cast<float*>(before_two_drafts_) - reinterpret_cast<float*>(s.gdp_state) : 0;
+                nemochonk_gdp_drafts(stream, part.count, gq_ + row * 5120, gk_ + row * 15360, gv_ + row * 7680, decay_ + row * 40,
                                      beta_ + row * 120, gdp_gate_ + row * 2560, p.q_conv, p.k_conv, p.v_conv, p.a_log, p.dt_bias,
                                      p.o_norm, state.q_conv + own, state.k_conv + own, state.v_conv + own, state.recurrent + own,
-                                     gdp_output_ + row * 2560, gdp_gated_ + row * 2560, checkpoint);
+                                     gdp_output_ + row * 2560, gdp_gated_ + row * 2560, checkpoint, earlier);
             }
             if (p.fitq_attn->wo.active) fitq_linear_exec(p.fitq_attn->wo.dl, tokens, gdp_gated_, update_, false, 0, trunk_.stream, false, false, p.layer, ".attention.wo.weight");
             else { cov_note_exl3_replaced(); linear(trunk_, p.wo, tokens, gdp_gated_, update_); }

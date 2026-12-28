@@ -12,7 +12,7 @@ __device__ float bf16_bits(uint16_t x) { return __uint_as_float(uint32_t(x) << 1
 __device__ float bf16(float x) { return bf16_bits(__bfloat16_as_ushort(__float2bfloat16(x))); }
 
 __global__ void conv(float* q, float* k, float* v, const uint16_t* qw, const uint16_t* kw,
-                     const uint16_t* vw, float* qs, float* ks, float* vs, int tokens, ptrdiff_t checkpoint) {
+                     const uint16_t* vw, float* qs, float* ks, float* vs, int tokens, ptrdiff_t checkpoint, ptrdiff_t earlier) {
     int channel = blockIdx.x * blockDim.x + threadIdx.x;
     if (channel >= Q + K + V) return;
     float* input;
@@ -31,6 +31,8 @@ __global__ void conv(float* q, float* k, float* v, const uint16_t* qw, const uin
     for (int token = 0; token < tokens; ++token) {
         if (checkpoint && token == tokens - 1)
             for (int i = 0; i < 4; ++i) history[checkpoint + i] = values[i];
+        if (earlier && token == tokens - 2)
+            for (int i = 0; i < 4; ++i) history[earlier + i] = values[i];
         float& x = input[token * stride + index];
         values[0] = values[1]; values[1] = values[2]; values[2] = values[3]; values[3] = x;
         float sum = 0;
@@ -147,7 +149,7 @@ __global__ __attribute__((amdgpu_flat_work_group_size(64, 64), amdgpu_waves_per_
 void recurrent(const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
                const float* __restrict__ decay, const float* __restrict__ beta,
                const uint16_t* __restrict__ a_log, const uint16_t* __restrict__ dt_bias,
-               float* __restrict__ states, float* __restrict__ output, int tokens, ptrdiff_t checkpoint) {
+               float* __restrict__ states, float* __restrict__ output, int tokens, ptrdiff_t checkpoint, ptrdiff_t earlier) {
     int head = blockIdx.x;
     int row = threadIdx.x;
     // Everything the loop needs once per token, except the values: a load from global memory
@@ -173,7 +175,8 @@ void recurrent(const float* __restrict__ q, const float* __restrict__ k, const f
 #pragma unroll
     for (int update = 0; update < HOUSE; ++update) value_ahead[update] = values[update * VD];
     for (int token = 0; token < tokens; ++token) {
-        if (checkpoint && token == tokens - 1) copy_row(stored + checkpoint, state);
+        const ptrdiff_t keep = token == tokens - 1 ? checkpoint : token == tokens - 2 ? earlier : 0;
+        if (keep) copy_row(stored + keep, state);
         const float* keys = k + token * K + head * HOUSE * KD;
         const float* query = q + token * Q + head * KD;
         const int ahead = min(token + 1, tokens - 1);
@@ -434,13 +437,14 @@ __global__ void gated_norm(const float* input, const float* gate, const uint16_t
 
 // Runs 1 to 1024 consecutive tokens. `gated` must have room for 1024 tokens, whatever `tokens` is.
 // Calls of 64 tokens or more go through the parts, which are slower for short calls and round differently.
-// Unless `checkpoint` is 0, the state before the last token is kept that many floats from the state.
-extern "C" void nemochonk_gdp_tokens(hipStream_t stream, int tokens, float* q, float* k, float* v,
+// Unless `checkpoint` is 0, the state before the last token is kept that many floats from the state; `earlier` is the same for the token
+// before it, for calls of less than 64 tokens.
+extern "C" void nemochonk_gdp_drafts(hipStream_t stream, int tokens, float* q, float* k, float* v,
     const float* decay, const float* beta, const float* gate, const uint16_t* qw, const uint16_t* kw,
     const uint16_t* vw, const uint16_t* a_log, const uint16_t* dt_bias, const uint16_t* onorm,
-    float* qs, float* ks, float* vs, float* state, float* output, float* gated, ptrdiff_t checkpoint) {
+    float* qs, float* ks, float* vs, float* state, float* output, float* gated, ptrdiff_t checkpoint, ptrdiff_t earlier) {
     int channels = gdp::Q + gdp::K + gdp::V;
-    gdp::conv<<<(channels + 255) / 256, 256, 0, stream>>>(q, k, v, qw, kw, vw, qs, ks, vs, tokens, checkpoint);
+    gdp::conv<<<(channels + 255) / 256, 256, 0, stream>>>(q, k, v, qw, kw, vw, qs, ks, vs, tokens, checkpoint, earlier);
     // Whole parts first; the rest includes the last token if the state before it is to be kept.
     const int parts = tokens < 64 ? 0 : (checkpoint ? tokens - 1 : tokens) / gdp::PART;
     float* scales = gated + gdp::ROUND * gdp::PART * gdp::K;
@@ -456,8 +460,15 @@ extern "C" void nemochonk_gdp_tokens(hipStream_t stream, int tokens, float* q, f
     if (const int t = parts * gdp::PART; t < tokens)
         gdp::recurrent<<<gdp::HEADS, gdp::VD, 0, stream>>>(from(q, t, gdp::Q), from(k, t, gdp::K), from(v, t, gdp::V),
             from(decay, t, gdp::HEADS), from(beta, t, gdp::HEADS * gdp::HOUSE), a_log, dt_bias, state,
-            from(output, t, gdp::HEADS * gdp::VD), tokens - t, checkpoint);
+            from(output, t, gdp::HEADS * gdp::VD), tokens - t, checkpoint, earlier);
     gdp::gated_norm<<<dim3(gdp::HEADS, tokens), gdp::VD, 0, stream>>>(output, gate, onorm, gated);
+}
+// The same with at most one state to keep.
+extern "C" void nemochonk_gdp_tokens(hipStream_t stream, int tokens, float* q, float* k, float* v,
+    const float* decay, const float* beta, const float* gate, const uint16_t* qw, const uint16_t* kw,
+    const uint16_t* vw, const uint16_t* a_log, const uint16_t* dt_bias, const uint16_t* onorm,
+    float* qs, float* ks, float* vs, float* state, float* output, float* gated, ptrdiff_t checkpoint) {
+    nemochonk_gdp_drafts(stream, tokens, q, k, v, decay, beta, gate, qw, kw, vw, a_log, dt_bias, onorm, qs, ks, vs, state, output, gated, checkpoint, 0);
 }
 // For the full_model.prefill-*.hip copies.
 extern "C" void nemochonk_gdp_decode(hipStream_t stream, float* q, float* k, float* v,
