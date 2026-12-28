@@ -186,6 +186,7 @@ struct FitqExpertBatch {
     float* y_latent_out;                       // [T*topk, 1536] per-product expert output latent (caller applies routing weights/sum)
     int T, topk;                               // topk <= 16, T in {1,2,4,8,16}
     int m_l_hint = 0;                          // optional gate_up.N == down.K multiple-of-128 hint (0 = safe max grids)
+    const int* h_expert_ids = nullptr;         // optional host copy of d_expert_ids: the grouped path then never waits for the GPU
 };
 // Executes for each product p: x_rot = input_hadamard(x_latent[tok], gate_up.s_in_pm1, K=1536);
 // h = gate_up(x_rot) in rotated intermediate basis -> output_unrotate via gate_up s_out/rot_out? NOTE for expert feed-forward:

@@ -718,6 +718,93 @@ __global__ __launch_bounds__(256) void k_fitq_a8_direct(FitqDeviceLinear dl, Fit
     }
 }
 
+// The same for whole chunks of 16 * GROUPS tokens, with two weight tiles per wave: each input load serves both tiles.
+template <int CID, int GROUPS, int PARTS>
+__global__ __launch_bounds__(256) void k_fitq_a8_direct2(FitqDeviceLinear dl, FitqDeviceActA8 act, float* __restrict__ y_out) {
+    constexpr int W = CID == 0 ? 28 : CID == 1 ? 40 : 48, PAIRS = 8 / PARTS;
+    __shared__ float sums[8][8][32];
+    const int lane = threadIdx.x & 31, wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+    const int part = wave % PARTS, pair = wave / PARTS, row = lane & 15;
+    const int nt_n = dl.N >> 4, nb = dl.K >> 7, nt = (blockIdx.x * PAIRS + pair) * 2;
+    const bool live = nt < nt_n;
+    const uint32_t next = nt + 1 < nt_n ? W : 0;  // an odd last tile is computed twice and stored once
+    const int tok0 = blockIdx.y * GROUPS * 16;
+    const RingStep s0 = ring_step<CID>(row * 4 + ((lane & 16) >> 3)), s1 = ring_step<CID>(row * 4 + ((lane & 16) >> 3) + 1);
+    const uint32_t in0 = uint32_t(tok0 + row) * uint32_t(dl.K), sx0 = uint32_t(tok0 + wmma_c_off(lane, lane & 7)) * uint32_t(nb);
+    float f[2][GROUPS][8];
+    #pragma unroll
+    for (int n = 0; n < 2; ++n)
+        #pragma unroll
+        for (int g = 0; g < GROUPS; ++g)
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) f[n][g][i] = 0.f;
+    if (live) for (int b = nb * part / PARTS, end = nb * (part + 1) / PARTS; b < end; ++b) {
+        int32x8_v c[2][GROUPS] = {};
+        const uint32_t* tw = dl.streams + (size_t(b) * 8 * nt_n + nt) * W;
+        #pragma unroll
+        for (int u = 0; u < 8; ++u, tw += size_t(nt_n) * W) {
+            uint32_t au[2][4];
+            #pragma unroll
+            for (int n = 0; n < 2; ++n) {
+                const uint32_t* t = n ? tw + next : tw;
+                const uint32_t w0 = ring_weights<CID>(t, s0), w1 = ring_weights<CID>(t, s1);
+#if FITQ_WMMA_GFX12
+                au[n][0] = w0; au[n][1] = w1; au[n][2] = w0; au[n][3] = w1;
+#else
+                const uint32_t o0 = __builtin_amdgcn_permlanex16(w0, w0, 0x76543210u, 0xFEDCBA98u, false, false);
+                const uint32_t o1 = __builtin_amdgcn_permlanex16(w1, w1, 0x76543210u, 0xFEDCBA98u, false, false);
+                const bool up = lane & 16;
+                au[n][0] = up ? o0 : w0; au[n][1] = up ? o1 : w1; au[n][2] = up ? w0 : o0; au[n][3] = up ? w1 : o1;
+#endif
+            }
+            #pragma unroll
+            for (int g = 0; g < GROUPS; ++g) {
+                const int8_t* src = act.q8 + size_t(in0 + uint32_t(g * 16) * uint32_t(dl.K)) + (b * 8 + u) * 16;
+#if FITQ_WMMA_GFX12
+                int32x2_v x2, a0, a1;  // a lane uses only its own 8 of the 16 bytes
+                __builtin_memcpy(&x2, src + ((lane & 16) >> 1), 8);
+                a0[0] = int(au[0][0]); a0[1] = int(au[0][1]); a1[0] = int(au[1][0]); a1[1] = int(au[1][1]);
+                c[0][g] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, x2, false, a0, c[0][g], false);
+                c[1][g] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, x2, false, a1, c[1][g], false);
+#else
+                uint32_t x[4];
+                __builtin_memcpy(x, src, 16);
+                c[0][g] = wmma_iu8_acc(c[0][g], au[0], reinterpret_cast<const int8_t*>(x));
+                c[1][g] = wmma_iu8_acc(c[1][g], au[1], reinterpret_cast<const int8_t*>(x));
+#endif
+            }
+        }
+        #pragma unroll
+        for (int g = 0; g < GROUPS; ++g) {
+            const uint32_t scales = __builtin_bit_cast(uint32_t, act.sx[size_t(sx0 + uint32_t(g * 16) * uint32_t(nb)) + b]);
+#define FITQ_ADD(i) { const float s = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp8(scales, i * 011111111)); \
+                      f[0][g][i] += s * float(c[0][g][i]); f[1][g][i] += s * float(c[1][g][i]); }
+            FITQ_ADD(0) FITQ_ADD(1) FITQ_ADD(2) FITQ_ADD(3) FITQ_ADD(4) FITQ_ADD(5) FITQ_ADD(6) FITQ_ADD(7)
+#undef FITQ_ADD
+        }
+    }
+    #pragma unroll
+    for (int n = 0; n < 2; ++n) {
+        const bool store = nt + n < nt_n;
+        const float scale = store ? dl.unit * dl.s_row[(nt + n) * 16 + row] : 0.f;
+        #pragma unroll
+        for (int g = 0; g < GROUPS; ++g) {
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) sums[wave][i][lane] = f[n][g][i];
+            __syncthreads();
+            for (int i = part; store && i < 8; i += PARTS) {
+                const int token = tok0 + g * 16 + wmma_c_off(lane, i);
+                float total = 0.f, centre = 0.f;
+                #pragma unroll
+                for (int p = 0; p < PARTS; ++p) total += sums[pair * PARTS + p][i][lane];
+                if (act.cb8) for (int b = 0; b < nb; ++b) centre += act.cb8[size_t(token) * nb + b];
+                y_out[size_t(token) * dl.N + (nt + n) * 16 + row] = (total - dl.centre * centre) * scale;
+            }
+            __syncthreads();
+        }
+    }
+}
+
 // K3 GEMV K-split partial buffer is preallocated during loading and pre-bound per (dev, stream).
 // Never allocated on first use; sharing one pointer across two different streams on the same device is rejected.
 static std::mutex g_ks_ws_mtx;
@@ -808,11 +895,17 @@ static void launch_direct(const FitqDeviceLinear& dl, const FitqDeviceActA8& act
     else if (dl.code_id == 1) k_fitq_a8_direct<1, GROUPS, PARTS><<<grid, 256, 0, stream>>>(dl, act, first, T, y);
     else k_fitq_a8_direct<2, GROUPS, PARTS><<<grid, 256, 0, stream>>>(dl, act, first, T, y);
 }
-// Whole chunks of the largest size, then the smallest size that holds the rest.
+static void launch_direct2(const FitqDeviceLinear& dl, const FitqDeviceActA8& act, int chunks, float* y, hipStream_t stream) {
+    constexpr int G = 4, P = 4, TILES = 16 / P;
+    const dim3 grid{unsigned((dl.N / 16 + TILES - 1) / TILES), unsigned(chunks)};
+    if (dl.code_id == 0) k_fitq_a8_direct2<0, G, P><<<grid, 256, 0, stream>>>(dl, act, y);
+    else if (dl.code_id == 1) k_fitq_a8_direct2<1, G, P><<<grid, 256, 0, stream>>>(dl, act, y);
+    else k_fitq_a8_direct2<2, G, P><<<grid, 256, 0, stream>>>(dl, act, y);
+}
+// Whole chunks of 64 tokens with two tiles per wave. What is left over 64 goes into one chunk of 128, which is faster than two.
 static void launch_direct(const FitqDeviceLinear& dl, const FitqDeviceActA8& act, int T, float* y, hipStream_t stream) {
-    constexpr int MAX = 8;
-    const int full = T / (16 * MAX), first = full * 16 * MAX, rest = T - first;
-    if (full) launch_direct<MAX>(dl, act, 0, full, T, y, stream);
+    const int left = T % 128, full = (left > 64 ? T - left : T) / 64, first = full * 64, rest = T - first;
+    if (full) launch_direct2(dl, act, full, y, stream);
     if (!rest) return;
     if (rest <= 16) launch_direct<1>(dl, act, first, 1, T, y, stream);
     else if (rest <= 32) launch_direct<2>(dl, act, first, 1, T, y, stream);
@@ -822,6 +915,9 @@ static void launch_direct(const FitqDeviceLinear& dl, const FitqDeviceActA8& act
 
 // Measured: on the R9700 (gfx12) the direct kernel takes half the time of the shared decode, on Strix Halo twice as long.
 static bool prefers_direct() {
+#ifdef FITQ_FORCE_DIRECT  // tests on other GPUs
+    return true;
+#endif
     static const std::vector<bool> gfx12 = [] {
         int n = 0;
         hipGetDeviceCount(&n);

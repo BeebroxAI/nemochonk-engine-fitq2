@@ -1165,10 +1165,9 @@ private:
             k5_activated_inplace<<<unsigned((n + 255) / 256), 256, 0, stream>>>(y_f32, n);
         }
         if (y_bf16) {
-            uint16_t* yb_ws = reinterpret_cast<uint16_t*>(ws_base + (is_head ? wso.hy_bf16 : wso.y_bf16));
+            // y_out is on the other R9700 or in mapped host memory; the router writes to both directly.
             size_t n = size_t(count) * size_t(dl.N);
-            k5_f32_to_bf16_rne<<<unsigned((n + 255) / 256), 256, 0, stream>>>(y_f32, yb_ws, n);
-            HIP_CHECK(hipMemcpyAsync(static_cast<uint16_t*>(y_out), yb_ws, n * sizeof(uint16_t), hipMemcpyDefault, stream));
+            k5_f32_to_bf16_rne<<<unsigned((n + 255) / 256), 256, 0, stream>>>(y_f32, static_cast<uint16_t*>(y_out), n);
         }
         if (hipGetLastError() != hipSuccess) throw std::runtime_error("FITQ2 linear kernel launch error");
     }
@@ -1374,6 +1373,7 @@ private:
                 fbg.T = nprod;
                 fbg.topk = 1;
                 fbg.m_l_hint = m_hint_local;
+                fbg.h_expert_ids = h_eids;
                 rc_g = fitq::fitq_experts_launch_grouped_bf16(&fbg, x_bf16_direct,
                                                               d_tok, static_cast<uint16_t*>(v.outputs_ptr), d_slot, 0, stream);
             }

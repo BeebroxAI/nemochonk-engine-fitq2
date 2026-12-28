@@ -888,10 +888,11 @@ __global__ __launch_bounds__(256) void k_grp_wmma_a8(const FitqDeviceExpertPair*
 
     const size_t nt_stride_w = size_t(nt_n) * W_WORDS;
     auto dec_blk_regs = [&](int bb, uint32_t outq[8]) {
-        const uint32_t* tw_base = dl.streams + (size_t(bb * 8) * size_t(nt_n) + size_t(nt_glob_dec)) * W_WORDS;
+        // The pointer comes from the expert table, so the compiler cannot see that it is global memory and would use flat loads.
+        const auto* tw_base = (const __attribute__((address_space(1))) uint32_t*)dl.streams + (size_t(bb * 8) * size_t(nt_n) + size_t(nt_glob_dec)) * W_WORDS;
         #pragma unroll
         for (int u = 0; u < 8; ++u) {
-            const uint32_t* tw = tw_base + size_t(u) * nt_stride_w;
+            const auto* tw = tw_base + size_t(u) * nt_stride_w;
             uint64_t comb = (uint64_t(tw[j0]) << 32) | uint64_t(tw[j1]);
             uint32_t state = (CID == 0) ? uint32_t((comb >> (40 - off)) & 0xFFFFFFull)
                                         : uint32_t(comb >> (32 - off));
@@ -1235,10 +1236,26 @@ static int launch_expert_grouped_a8(const FitqExpertBatch* batch, hipStream_t st
     k_grp_reset<<<unsigned((P_pad_bound + 255) / 256), 256, 0, stream>>>(ws.d_counts, ws.d_p_orig, P_pad_bound);
     k_grp_hist<<<unsigned((P + 255) / 256), 256, 0, stream>>>(batch->d_expert_ids, P, ws.d_counts);
     k_grp_scan<<<1, 32, 0, stream>>>(ws.d_counts, ws.d_off, ws.d_cursor, ws.d_cpad);
-    hipMemcpyAsync(ws.h_cpad_pin, ws.d_cpad, sizeof(int), hipMemcpyDeviceToHost, stream);
-    hipEventRecord(ws.done_ev, stream);
-    if (hipEventSynchronize(ws.done_ev) != hipSuccess) return -18;  // event-scoped sync: only waits this call's scan+D2H
-    const int cpad = *ws.h_cpad_pin;
+    // Rows after padding every expert's group to GRP_PT, the same sum as in k_grp_scan.
+    int cpad = 0;
+    if (batch->h_expert_ids) {
+        int counts[512] = {};
+        for (int p = 0; p < P; ++p) {
+            const int e = batch->h_expert_ids[p];
+            if (e < 0 || e >= 512) return -21;
+            if (counts[e]++ % GRP_PT == 0) cpad += GRP_PT;
+        }
+    }
+#ifndef FITQ_CHECK_CPAD
+    if (!batch->h_expert_ids)
+#endif
+    {
+        hipMemcpyAsync(ws.h_cpad_pin, ws.d_cpad, sizeof(int), hipMemcpyDeviceToHost, stream);
+        hipEventRecord(ws.done_ev, stream);
+        if (hipEventSynchronize(ws.done_ev) != hipSuccess) return -18;  // event-scoped sync: only waits this call's scan+D2H
+        if (batch->h_expert_ids && cpad != *ws.h_cpad_pin) return -22;
+        cpad = *ws.h_cpad_pin;
+    }
     if (cpad <= 0 || cpad > GRP_PAD_CAP) return -19;
     k_grp_tiles<<<unsigned((cpad / GRP_PT + 255) / 256), 256, 0, stream>>>(ws.d_off, ws.d_cpad, ws.d_eid_tile);
     k_grp_scatter<<<unsigned((P + 255) / 256), 256, 0, stream>>>(batch->d_expert_ids, P, ws.d_cursor, ws.d_p_orig);

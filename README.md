@@ -13,12 +13,12 @@ Tokens per second on that machine, 27 and 28 December 2026:
 | Prompt of about 1,024 tokens | 766 | 649 |
 | Prompt of about 4,096 tokens | 979 | 785 |
 | Prompt of about 8,192 tokens | 914 | 793 |
-| Prompt of 32,768 filler words | 1,093 to 1,185 | about 1,000 |
-| One chat | 59.9 | 51.7 |
-| Two chats together | 73.3 | 73.6 |
+| Prompt of 32,768 filler words, repeated until the GPUs are warm | 1,105 | 1,016 |
+| One chat | 58.8 | 56.3 |
+| Two chats together | 76.3 | 76.0 |
 
-Medians of three prompts and means of three answers. The runs were made at different times, not alternating. The 32,768 row was measured with this
-version, the other FITQ2 rows with the one before it, which is 1 to 2% slower.
+The first four rows are medians of three prompts and come from an earlier version of this fork. The last three were measured with this version: the mean
+of four prompts and of three answers. EXL3 and FITQ2 ran one after the other, not alternating.
 
 Accuracy has only been compared with the original model on one prompt. The mean KL divergence is 0.0074, against 0.0149 for EXL3, but the most likely
 token agrees on 98.2% of positions, against 99.3% for EXL3. One prompt is too little to call either more accurate.
