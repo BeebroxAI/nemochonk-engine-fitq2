@@ -3,7 +3,7 @@
 This is [nemochonk-engine](https://github.com/BeebroxAI/nemochonk-engine) P45 with support for FITQ2 weights.
 
 > **Experimental.** The full model runs with FITQ2 on the machine described below. It is faster than EXL3 there with
-> long prompts, one chat and two chats. The lead in a single chat is about 3% and comes from drafting two tokens, which was not tried with EXL3. Shorter prompts have not been compared again with this version. Use this fork to try the FITQ2 weights or to work on the kernels.
+> long prompts, one chat and two chats. The lead in a single chat is only about 1%. Shorter prompts have not been compared again with this version. Use this fork to try the FITQ2 weights or to work on the kernels.
 
 Tokens per second on that machine, 27 and 28 December 2026:
 
@@ -15,14 +15,15 @@ Tokens per second on that machine, 27 and 28 December 2026:
 | Prompt of about 8,192 tokens | 914 | 793 |
 | Document of 17,770 tokens, repeated until the GPUs are warm | 913 | 1,042 |
 | Prompt of 32,768 filler words, repeated until the GPUs are warm | 1,141 | 1,173 |
-| One chat | 58.9 | 60.5 |
-| Two chats together | 75.9 | 82.8 |
+| One chat | 59.4 | 60.3 |
+| Two chats together | 75.8 | 82.8 |
 
 The first four rows are medians of three prompts and come from an earlier version of this fork. The two warm prompt rows are means of three runs with
 this version. Both engines used `PREFILL_LANES=3` there; EXL3 ran with 786,432 positions instead of 1,048,576, because the third chunk does not fit safely
 otherwise. With its default of two chunks EXL3 reached 852 and 1,113. The chat rows are means over 16 chats of 192
-tokens, one at a time and in 8 pairs, two rounds each. EXL3 and FITQ2 ran one after the other, not alternating. EXL3 drafted one token per step and chat, FITQ2 up to two.
-With one draft an earlier version of this fork reached 57.7 with one chat and 81.7 with two.
+tokens, one at a time and in 8 pairs, two rounds each. EXL3 and FITQ2 ran one after the other, not alternating. Both ran in this engine, and each chat row
+shows EXL3 with its better setting: up to two drafts with one chat, one draft with two chats. Its other results were 58.8 with one chat and one draft, and
+69.8 with two chats and two drafts. FITQ2 used up to two drafts in both rows.
 
 Accuracy has only been compared with both the original model and EXL3 on one prompt. The mean KL divergence is 0.0074, against 0.0149 for EXL3, but the most likely
 token agrees on 98.2% of positions, against 99.3% for EXL3. One prompt is too little to call either more accurate.
