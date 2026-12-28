@@ -513,6 +513,67 @@ __global__ __launch_bounds__(256) void k_exp_gemm_a8_fast(int which, const FitqD
     }
 }
 
+constexpr int DOWN_SPLIT_BLOCKS = 56;  // input blocks of 128 that k_exp_down_split has room for
+// Down product of k_exp_gemm_a8_fast with 128 output rows per group and 8 * S / TL waves. S > 1 splits the input blocks over S
+// waves per tile, TL > 1 gives a wave several tiles. Block sums are added in the original order, so the bits do not change.
+template <int S, int TL>
+__global__ __launch_bounds__(256 * S / TL) void k_exp_down_split(const FitqDeviceExpertPair* __restrict__ table, const int* __restrict__ expert_index_map,
+                                                               const int* __restrict__ d_expert_ids, const int8_t* __restrict__ xq, const float* __restrict__ sx,
+                                                               const float* __restrict__ cb8, int x_stride, float* __restrict__ y_final, int yf_stride,
+                                                               uint16_t* __restrict__ y_bf16_out, const int* __restrict__ d_slot_map) {
+    static_assert(S == 1 || TL == 1);
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, p = blockIdx.y, e = d_expert_ids[p];
+    const FitqDeviceLinear& dl = table[expert_index_map ? expert_index_map[e] : e].down;
+    const int N = dl.N, nb = dl.K >> 7, first = wave / S * TL, part = wave % S;
+    if (int(blockIdx.x) * 128 >= N) return;
+    K4FqLane lc; lc.init(lane);
+    const size_t step = size_t(N >> 4) * 28ull;
+    const uint32_t* wbase = dl.streams + size_t(blockIdx.x * 8 + first) * 28ull;
+    const float *sx_row = sx + size_t(p) * size_t(x_stride >> 7), *cb_row = cb8 + size_t(p) * size_t(x_stride >> 7);
+    const uint32_t* q_row = reinterpret_cast<const uint32_t*>(xq + size_t(p) * size_t(x_stride)) + 2 * (lane >> 4);
+    __shared__ float sh_h[128];
+    __shared__ float sums[S > 1 ? DOWN_SPLIT_BLOCKS * 128 : 1];
+    float facc[TL] = {};
+    for (int b = nb * part / S, end = nb * (part + 1) / S; b < end; ++b) {
+        int a0[TL] = {}, a1[TL] = {};
+        const uint32_t* tp = wbase + size_t(b * 8) * step;
+        #pragma unroll 2
+        for (int kt = 0; kt < 8; ++kt, tp += step) {
+            const uint32_t* ax = q_row + b * 32 + kt * 4;
+            const uint32_t x0 = ax[0], x1 = ax[1];
+            #pragma unroll
+            for (int t = 0; t < TL; ++t) {
+                const uint32_t* w = tp + t * 28;
+                const uint32_t fw = w[12 + lc.f_idx];
+                a0[t] = k4_dot4i8(k4_step_words(w[lc.w0a], w[lc.w1a], fw, lc.offa, lc.ka, lc.fsa), x0, a0[t]);
+                a1[t] = k4_dot4i8(k4_step_words(w[lc.w0b], w[lc.w1b], fw, lc.offb, lc.kb, lc.fsb), x1, a1[t]);
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < TL; ++t) {
+            int v = a0[t] + a1[t];
+            v += __shfl_xor_sync(0xffffffffffffffffull, v, 16);
+            if (lane >= 16) continue;
+            if constexpr (S > 1) sums[b * 128 + first * 16 + lane] = sx_row[b] * float(v) - dl.centre * cb_row[b];
+            else facc[t] = k5_gemm_b_accum(facc[t], sx_row[b], v, dl.centre, cb_row, b);
+        }
+    }
+    if constexpr (S > 1) {
+        __syncthreads();
+        if (wave < 4) {
+            float f = 0;
+            #pragma unroll 4
+            for (int b = 0; b < nb; ++b) f += sums[b * 128 + threadIdx.x];
+            sh_h[threadIdx.x] = f * (dl.unit * dl.s_row[blockIdx.x * 128 + threadIdx.x]);
+        }
+    } else if (lane < 16) {
+        #pragma unroll
+        for (int t = 0; t < TL; ++t) sh_h[(first + t) * 16 + lane] = facc[t] * (dl.unit * dl.s_row[blockIdx.x * 128 + (first + t) * 16 + lane]);
+    }
+    __syncthreads();
+    if (wave == 0) k4_out_epilogue_warp(dl, sh_h, y_final, yf_stride, y_bf16_out, d_slot_map, p, blockIdx.x, lane);
+}
+
 // ---------------- Expert-grouped A8 WMMA prefill path (groups all products of one batch by expert) ----------------
 constexpr int GRP_PT = k5::K4_GRP_PT;
 constexpr int GRP_CCHUNK = k5::K4_GRP_CCHUNK;
@@ -1457,7 +1518,13 @@ static int launch_expert_token_chunk(const FitqExpertBatch* batch, int t0, int d
 
     if (use_a8) {
         dim3 gd(unsigned(EXP_LAT / 128), unsigned(P));
-        k_exp_gemm_a8_fast<<<gd, 256, 0, stream>>>(1, sub.expert_table, sub.expert_index_map, sub.d_expert_ids, g_ws.q8_dn, g_ws.sx_dn, g_ws.cb8_dn, g_ws.ydn_pre, EXP_MCAP, EXP_LAT, sub.y_latent_out, EXP_LAT, y_bf16_out, sub_slot_map);
+        // Strix Halo has 40 units with room for 1,280 waves. Tiny launches leave most of them empty, so their waves take fewer
+        // blocks each; at 14-20 and 27-33 products the last groups would wait for a free unit, so their waves take four tiles.
+        const bool halo = on_gfx11() && m_hint && m_hint <= DOWN_SPLIT_BLOCKS * 128, fewer = (P >= 14 && P <= 20) || (P >= 27 && P <= 33);
+        if (halo && P <= 3) k_exp_down_split<4, 1><<<gd, 1024, 0, stream>>>(sub.expert_table, sub.expert_index_map, sub.d_expert_ids, g_ws.q8_dn, g_ws.sx_dn, g_ws.cb8_dn, EXP_MCAP, sub.y_latent_out, EXP_LAT, y_bf16_out, sub_slot_map);
+        else if (halo && P <= 6) k_exp_down_split<2, 1><<<gd, 512, 0, stream>>>(sub.expert_table, sub.expert_index_map, sub.d_expert_ids, g_ws.q8_dn, g_ws.sx_dn, g_ws.cb8_dn, EXP_MCAP, sub.y_latent_out, EXP_LAT, y_bf16_out, sub_slot_map);
+        else if (halo && fewer) k_exp_down_split<1, 4><<<gd, 64, 0, stream>>>(sub.expert_table, sub.expert_index_map, sub.d_expert_ids, g_ws.q8_dn, g_ws.sx_dn, g_ws.cb8_dn, EXP_MCAP, sub.y_latent_out, EXP_LAT, y_bf16_out, sub_slot_map);
+        else k_exp_gemm_a8_fast<<<gd, 256, 0, stream>>>(1, sub.expert_table, sub.expert_index_map, sub.d_expert_ids, g_ws.q8_dn, g_ws.sx_dn, g_ws.cb8_dn, g_ws.ydn_pre, EXP_MCAP, EXP_LAT, sub.y_latent_out, EXP_LAT, y_bf16_out, sub_slot_map);
     } else {
         dim3 gd(unsigned(EXP_LAT / 64), unsigned(P));
         k_exp_gemm_pre<<<dim3(unsigned(EXP_LAT / 16), unsigned(P)), 256, 0, stream>>>(1, sub.expert_table, sub.expert_index_map, sub.d_expert_ids, g_ws.xrot_dn, g_ws.q8_dn, g_ws.sx_dn, g_ws.cb8_dn, g_ws.ydn_pre, EXP_MCAP, EXP_LAT, 0);

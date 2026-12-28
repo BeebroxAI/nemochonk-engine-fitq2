@@ -3,22 +3,24 @@
 This is [nemochonk-engine](https://github.com/BeebroxAI/nemochonk-engine) P45 with support for FITQ2 weights.
 
 > **Experimental.** The full model runs with FITQ2 on the machine described below. It is faster than EXL3 there with
-> long prompts, one chat and two chats. The lead in a single chat is only about 1%. Shorter prompts have not been compared again with this version. Use this fork to try the FITQ2 weights or to work on the kernels.
+> long prompts, one chat and two chats. The lead in a single chat is only about 3%, and prompts of up to about 1,024 tokens take about as long as with EXL3. Use this fork to try the FITQ2 weights or to work on the kernels.
 
-Tokens per second on that machine, 27 and 28 December 2026:
+Tokens per second on that machine, 27 to 29 December 2026:
 
 | | EXL3 | FITQ2 |
 |---|---:|---:|
-| Prompt of about 128 tokens | 261 | 253 |
-| Prompt of about 1,024 tokens | 766 | 649 |
-| Prompt of about 4,096 tokens | 979 | 785 |
-| Prompt of about 8,192 tokens | 914 | 793 |
+| Prompt of about 128 tokens | 264 | 274 |
+| Prompt of about 1,024 tokens | 766 | 778 |
+| Prompt of about 4,096 tokens | 979 | 1,037 |
+| Prompt of about 8,192 tokens | 914 | 1,115 |
 | Document of 17,770 tokens, repeated until the GPUs are warm | 913 | 1,042 |
-| Prompt of 32,768 filler words, repeated until the GPUs are warm | 1,141 | 1,173 |
-| One chat | 59.4 | 60.3 |
-| Two chats together | 75.8 | 82.8 |
+| Prompt of 32,768 filler words, repeated until the GPUs are warm | 1,141 | 1,176 |
+| One chat | 59.4 | 60.9 |
+| Two chats together | 75.8 | 83.7 |
 
-The first four rows are medians of three prompts and come from an earlier version of this fork. The two warm prompt rows are means of three runs with
+The first four rows are medians of three prompts, measured with the version before this one. FITQ2 used `PREFILL_LANES=3`; EXL3 is shown with its better
+setting of two or three chunks per row. Single runs differ by up to 40%, and EXL3 got slower from run to run, so these rows are only a rough comparison.
+The two warm prompt rows are means of three runs with
 this version. Both engines used `PREFILL_LANES=3` there; EXL3 ran with 786,432 positions instead of 1,048,576, because the third chunk does not fit safely
 otherwise. With its default of two chunks EXL3 reached 852 and 1,113. The chat rows are means over 16 chats of 192
 tokens, one at a time and in 8 pairs, two rounds each. EXL3 and FITQ2 ran one after the other, not alternating. Both ran in this engine, and each chat row
