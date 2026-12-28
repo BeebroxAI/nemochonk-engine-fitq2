@@ -2,8 +2,8 @@
 
 This is [nemochonk-engine](https://github.com/BeebroxAI/nemochonk-engine) P45 with support for FITQ2 weights.
 
-> **Experimental.** The full model runs with FITQ2 on the machine described below. It reads long prompts faster than EXL3 there, but EXL3 is
-> still slightly faster in a single chat, and shorter prompts have not been compared again with this version. Use this fork to try the FITQ2 weights or to work on the kernels.
+> **Experimental.** The full model runs with FITQ2 on the machine described below. It reads long prompts faster than EXL3 there and is
+> faster with two chats at once, but EXL3 is still about 3% faster in a single chat. Shorter prompts have not been compared again with this version. Use this fork to try the FITQ2 weights or to work on the kernels.
 
 Tokens per second on that machine, 27 and 28 December 2026:
 
@@ -13,17 +13,17 @@ Tokens per second on that machine, 27 and 28 December 2026:
 | Prompt of about 1,024 tokens | 766 | 649 |
 | Prompt of about 4,096 tokens | 979 | 785 |
 | Prompt of about 8,192 tokens | 914 | 793 |
-| Document of 17,770 tokens, repeated until the GPUs are warm | 913 | 1,009 |
-| Prompt of 32,768 filler words, repeated until the GPUs are warm | 1,141 | 1,179 |
-| One chat | 58.8 | 58.5 |
-| Two chats together | 76.3 | 76.9 |
+| Document of 17,770 tokens, repeated until the GPUs are warm | 913 | 1,043 |
+| Prompt of 32,768 filler words, repeated until the GPUs are warm | 1,141 | 1,175 |
+| One chat | 58.9 | 57.4 |
+| Two chats together | 75.9 | 82.1 |
 
 The first four rows are medians of three prompts and come from an earlier version of this fork. The two warm prompt rows are means of three runs with
 this version. Both engines used `PREFILL_LANES=3` there; EXL3 ran with 786,432 positions instead of 1,048,576, because the third chunk does not fit safely
-otherwise. With its default of two chunks EXL3 reached 852 and 1,113. The chat rows are means of three answers. EXL3 and FITQ2 ran one after the other,
-not alternating.
+otherwise. With its default of two chunks EXL3 reached 852 and 1,113. The chat rows are means over 16 chats of 192
+tokens, one at a time and in 8 pairs, two rounds each. EXL3 and FITQ2 ran one after the other, not alternating.
 
-Accuracy has only been compared with the original model on one prompt. The mean KL divergence is 0.0074, against 0.0149 for EXL3, but the most likely
+Accuracy has only been compared with both the original model and EXL3 on one prompt. The mean KL divergence is 0.0074, against 0.0149 for EXL3, but the most likely
 token agrees on 98.2% of positions, against 99.3% for EXL3. One prompt is too little to call either more accurate.
 
 ## FITQ2
@@ -44,6 +44,9 @@ export PREFILL_LANES=3
 ```
 
 `PREFILL_LANES=3` works on three chunks of a prompt at once instead of two. The plan leaves room for the third on the first R9700.
+
+The plan places the experts for chats and documents alike. Moving FITQ2 experts between the cards and Strix Halo left the output bit-identical in tests.
+Moving EXL3 experts changes it slightly, because the F16 matrix instruction rounds differently on the two GPU types.
 
 Without `K5_PLAN_JSON` the engine uses only the EXL3 files, like the original.
 
