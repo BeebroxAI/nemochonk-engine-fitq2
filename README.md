@@ -2,8 +2,8 @@
 
 This is [nemochonk-engine](https://github.com/BeebroxAI/nemochonk-engine) P45 with support for FITQ2 weights.
 
-> **Experimental, and slower than the original.** The full model runs with FITQ2 on the machine described below, but EXL3 is still faster, most of
-> all at reading prompts. Use this fork to try the FITQ2 weights or to work on the kernels.
+> **Experimental.** The full model runs with FITQ2 on the machine described below. It read one long document faster than EXL3 there, but EXL3 is
+> still faster at most other prompts and in a single chat. Use this fork to try the FITQ2 weights or to work on the kernels.
 
 Tokens per second on that machine, 27 and 28 December 2026:
 
@@ -13,12 +13,14 @@ Tokens per second on that machine, 27 and 28 December 2026:
 | Prompt of about 1,024 tokens | 766 | 649 |
 | Prompt of about 4,096 tokens | 979 | 785 |
 | Prompt of about 8,192 tokens | 914 | 793 |
-| Prompt of 32,768 filler words, repeated until the GPUs are warm | 1,105 | 1,016 |
+| Document of 17,770 tokens, repeated until the GPUs are warm | 849 | 904 |
+| Prompt of 32,768 filler words, repeated until the GPUs are warm | 1,110 | 1,078 |
 | One chat | 58.8 | 56.3 |
 | Two chats together | 76.3 | 76.0 |
 
-The first four rows are medians of three prompts and come from an earlier version of this fork. The last three were measured with this version: the mean
-of four prompts and of three answers. EXL3 and FITQ2 ran one after the other, not alternating.
+The first four rows are medians of three prompts and come from an earlier version of this fork. The two warm prompt rows are means of three runs with
+this version and `PREFILL_LANES=3`. EXL3 ran with its default of two; it has not been tried with three. The chat rows are means of three answers, measured
+just before the change to three. EXL3 and FITQ2 ran one after the other, not alternating.
 
 Accuracy has only been compared with the original model on one prompt. The mean KL divergence is 0.0074, against 0.0149 for EXL3, but the most likely
 token agrees on 98.2% of positions, against 99.3% for EXL3. One prompt is too little to call either more accurate.
@@ -31,13 +33,16 @@ That is what fits into the memory of these three GPUs with 1,048,576 positions. 
 The FITQ2 files are [Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw)
 at revision `382e7a98a2a53b4e49c1c2e84782aa638bafaaef`, 183 GB. The EXL3 files are described [below](#model-files).
 
-Build as described [below](#build), then set three variables before starting the server:
+Build as described [below](#build), then set four variables before starting the server:
 
 ```bash
 export K5_PLAN_JSON=$PWD/full/fitq2-plan.json
 export K5_PREPARED_JSON=$PWD/full/fitq2-data.json
 export K5_FITQ_CKPT=~/models/nemochonk-fitq2
+export PREFILL_LANES=3
 ```
+
+`PREFILL_LANES=3` works on three chunks of a prompt at once instead of two. The plan leaves room for the third on the first R9700.
 
 Without `K5_PLAN_JSON` the engine uses only the EXL3 files, like the original.
 
