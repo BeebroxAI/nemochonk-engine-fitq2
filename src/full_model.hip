@@ -28,7 +28,7 @@
 #include "fitq_k5_routing.hpp"
 #include "full_tensor_io.h"
 #include "model_kernels.hip"
-#include "mtp.hip"
+#include "mtp_shared.hip"
 #include "router_fast.hip"
 
 extern "C" void nemochonk_gdp_drafts(hipStream_t, int, float*, float*, float*,
@@ -439,10 +439,13 @@ public:
         } else if (auto last = advance_prompt(step)) {
             parts.push_back(*last);
         }
+        std::vector<Judged> judged;
         for (const Part& part : parts) {
             session_ = part.session;
-            session_->outcome.reason = pick_tokens(part, step);
+            judged.push_back(judge(part, step));
+            session_->outcome.reason = judged.back().end;
         }
+        if (drafting_ && !judged.empty()) draft_together(judged);
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         std::vector<Outcome> ended;
         for (Session& s : sessions_) {
@@ -616,9 +619,10 @@ private:
         s.picks = 1;
         return run_prompt(ids, stop, step);
     }
-    // Picks session_'s next tokens after a call with this part and prepares its
-    // next generation step. Returns why the request ended, or nullptr.
-    const char* pick_tokens(const Part& part, const Step& step) {
+    // A part whose tokens have been picked: its first `known` tokens stay, `next` follows them. `end`: why the request ended, or nullptr.
+    struct Judged { Part part; int known, next; const char* end; };
+    // Picks session_'s next tokens after a call with this part. Its next step starts with the last of them.
+    Judged judge(const Part& part, const Step& step) {
         Session& s = *session_;
         const int max_tokens = s.request.count + 1;
         // The call left `picks` rows of logits; its tokens after the first were
@@ -637,29 +641,77 @@ private:
             else if (s.produced == max_tokens) end = "length";
             if (confirmed && !end) continue;
             if (drafts) drop_drafts(drafts);
-            // Every token still cached from the last call has its successor now.
-            const int known = part.count - drafts;
-            if (drafting_) add_draft_rows(*last_lane_, part.row, part.position, known, next);
-            if (end) return end;
             s.tokens[0] = next;
-            const bool alone = std::none_of(sessions_.begin(), sessions_.end(), [&](const Session& o) { return &o != &s && o.running && !o.cancelled && o.generating(); });
-            const int most = drafting_ ? batch_size(std::min(alone ? most_picks_ : shared_picks_, max_tokens - s.produced)) : 1;
-            s.picks = std::min(most, PICKS);
-            if (s.picks > 1) {
-                double sure = 1;
-                s.tokens[1] = draft(part.row, known, most > PICKS ? &sure : nullptr);
-                ++s.outcome.drafted;
-                if (most > PICKS && sure >= second_draft_from_) {
-                    double second = 1;
-                    s.tokens[2] = draft_deeper(part.row, s.tokens[1], &second);
-                    if (sure * second >= third_row_from_) {
-                        s.picks = MAX_PICKS;
-                        ++s.outcome.drafted;
-                    }
-                }
-            }
-            return nullptr;
+            s.picks = 1;
+            return {part, part.count - drafts, next, end};
         }
+    }
+    // Stores the drafter's rows of all parts of the call that ended last and drafts for the requests that go on.
+    void draft_together(std::span<const Judged> judged) {
+        static_assert(DRAFT_ROWS >= 2 * MAX_PICKS && DRAFT_CHATS == 2);
+        uint16_t* embeddings = last_lane_->draft_embeddings.get();
+        const Part& last = judged.back().part;
+        const int total = last.row + last.count;
+        std::array<DraftPart, DRAFT_CHATS> parts;
+        int n = 0;
+        // Every token still cached from the last call has its successor now.
+        for (const Judged& j : judged) {
+            session_ = j.part.session;
+            parts[n++] = {&session_->drafter, j.part.row, j.known, j.part.position};
+            uint16_t* rows = embeddings + size_t(j.part.row) * H;
+            copy_embeddings(session_->cached.data() + j.part.position + 1, j.known - 1, rows);
+            copy_embeddings(&j.next, 1, rows + size_t(j.known - 1) * H);
+        }
+        if (total <= DRAFT_ROWS) draft_rows_shared(shared_drafter_, parts.data(), n, total, trunk_.stream, embeddings, head_input_);
+        else draft_rows(*parts[0].d, trunk_.stream, embeddings, head_input_, parts[0].first, parts[0].count);  // the end of a prompt
+
+        struct Drafting { Session* session; int most; double sure; };
+        std::array<Drafting, DRAFT_CHATS> chats;
+        n = 0;
+        for (const Judged& j : judged) {
+            Session& s = *(session_ = j.part.session);
+            const bool alone = std::none_of(sessions_.begin(), sessions_.end(), [&](const Session& o) { return &o != &s && o.running && !o.cancelled && o.generating(); });
+            const int most = batch_size(std::min(alone ? most_picks_ : shared_picks_, s.request.count + 1 - s.produced));
+            if (j.end || most < PICKS) continue;
+            parts[n] = {&s.drafter, j.part.row, j.known, j.part.position};
+            chats[n++] = {&s, most, 1};
+        }
+        if (!n) return;
+        std::array<Drafted, DRAFT_CHATS> drafted = draft_round(parts.data(), n);
+        int first = 0, m = 0;  // chats that go for a second draft, and the first of them
+        for (int i = 0; i < n; ++i) {
+            Session& s = *chats[i].session;
+            s.tokens[1] = drafted[i].token;
+            s.picks = PICKS;
+            ++s.outcome.drafted;
+            if (chats[i].most <= PICKS || drafted[i].sure < second_draft_from_) continue;
+            if (!m) first = i;
+            // Row i of head_input_ has the hidden state that drafted this token. The next step writes this drafter row again.
+            copy_embeddings(&s.tokens[1], 1, embeddings + size_t(i) * H);  // the first round has waited for the last reader
+            parts[m] = {&s.drafter, m, 1, int(s.cached.size())};
+            chats[m++] = {&s, chats[i].most, drafted[i].sure};
+        }
+        if (!m) return;
+        draft_rows_shared(shared_drafter_, parts.data(), m, m, trunk_.stream, embeddings + size_t(first) * H, head_input_ + size_t(first) * H);
+        drafted = draft_round(parts.data(), m);
+        for (int i = 0; i < m; ++i) {
+            if (chats[i].sure * drafted[i].sure < third_row_from_) continue;
+            Session& s = *chats[i].session;
+            s.tokens[2] = drafted[i].token;
+            s.picks = MAX_PICKS;
+            ++s.outcome.drafted;
+        }
+    }
+    struct Drafted { int token; double sure; };  // with the drafter's probability for it
+    // Drafts one token per part, whose drafter rows are stored. Overwrites the first rows of head_input_ and of the logits.
+    std::array<Drafted, DRAFT_CHATS> draft_round(const DraftPart* parts, int n) {
+        draft_last_shared(shared_drafter_, parts, n, trunk_.stream, trunk_.scratch, head_input_);
+        compute_logits(head_input_, 0, n);
+        for (int row = 0; row < n; ++row) launch_mass(row), launch_argmax(row);
+        for (const HeadShare& share : head_) HIP_CHECK(hipStreamSynchronize(share.queue->stream));
+        std::array<Drafted, DRAFT_CHATS> result{};
+        for (int row = 0; row < n; ++row) result[row] = {greedy_token(row), top_probability(row)};
+        return result;
     }
     // Undoes the last one or two drafts of session_'s part of the last call.
     void drop_drafts(int count) {
@@ -684,50 +736,46 @@ private:
         auto table = reinterpret_cast<const uint16_t*>(token_table_.data());
         for (int i = 0; i < count; ++i) std::copy_n(table + size_t(tokens[i]) * H, H, rows + size_t(i) * H);
     }
-    // Drafts the token after the one that add_draft_rows got with `count` rows.
-    // Overwrites `row` of head_input_ and of the logits. `sure`: the drafter's
-    // probability for its token.
-    int draft(int row, int count, double* sure) {
-        std::mt19937_64 unused;
-        float* hidden = head_input_ + size_t(row) * H;
-        draft_last(session_->drafter, trunk_.stream, trunk_.scratch, position() - count, count, hidden);
-        compute_logits(hidden, row, 1);
-        if (sure) launch_mass(row);
-        const int token = next_token(row, {}, unused);
-        if (sure) *sure = top_probability();
-        return token;
-    }
-    // Drafts the token after `drafted`, which draft() just returned for the same
-    // row. The next step's add_draft_rows writes this drafter row again.
-    int draft_deeper(int row, int drafted, double* sure) {
-        uint16_t* embedding = last_lane_->draft_embeddings.get() + size_t(row) * H;
-        copy_embeddings(&drafted, 1, embedding);  // draft() has waited for the last reader
-        draft_rows(session_->drafter, trunk_.stream, embedding, head_input_ + size_t(row) * H, position(), 1);
-        std::mt19937_64 unused;
-        float* hidden = head_input_ + size_t(row) * H;
-        draft_last(session_->drafter, trunk_.stream, trunk_.scratch, position(), 1, hidden);
-        compute_logits(hidden, row, 1);
-        launch_mass(row);
-        const int token = next_token(row, {}, unused);
-        *sure = top_probability();
-        return token;
-    }
     void launch_mass(int row) {
         constexpr int GROUP_COLS = VOCAB / ARGMAX_GROUPS;
         for (const HeadShare& share : head_) {
             const int cols = share.view.cols;
             HIP_CHECK(hipSetDevice(share.device));
-            softmax_mass<<<cols / GROUP_COLS, 256, 0, share.queue->stream>>>(share.logits + size_t(row) * cols, cols, masses_.get() + share.first / GROUP_COLS);
+            softmax_mass<<<cols / GROUP_COLS, 256, 0, share.queue->stream>>>(share.logits + size_t(row) * cols, cols, masses_.get() + row * ARGMAX_GROUPS + share.first / GROUP_COLS);
         }
         HIP_CHECK(hipSetDevice(0));
     }
-    // Of the row launch_mass read, once its streams are done.
-    double top_probability() const {
+    // Of a row that launch_mass read, once its streams are done.
+    double top_probability(int row) const {
+        const Mass* masses = masses_.get() + row * ARGMAX_GROUPS;
         float top = -INFINITY;
         double sum = 0;
-        for (int i = 0; i < ARGMAX_GROUPS; ++i) top = std::max(top, masses_[i].top);
-        for (int i = 0; i < ARGMAX_GROUPS; ++i) sum += masses_[i].sum * std::exp(double(masses_[i].top - top));
+        for (int i = 0; i < ARGMAX_GROUPS; ++i) top = std::max(top, masses[i].top);
+        for (int i = 0; i < ARGMAX_GROUPS; ++i) sum += masses[i].sum * std::exp(double(masses[i].top - top));
         return 1 / sum;
+    }
+    // `slot`, below DRAFT_CHATS, says where the result goes.
+    void launch_argmax(int row, int slot) {
+        constexpr int GROUP_COLS = VOCAB / ARGMAX_GROUPS;
+        for (const HeadShare& share : head_) {
+            const int cols = share.view.cols;
+            HIP_CHECK(hipSetDevice(share.device));
+            argmax<<<cols / GROUP_COLS, 256, 0, share.queue->stream>>>(share.logits + size_t(row) * cols, cols, picks_.get() + slot * ARGMAX_GROUPS + share.first / GROUP_COLS);
+        }
+        HIP_CHECK(hipSetDevice(0));
+    }
+    void launch_argmax(int row) { launch_argmax(row, row); }
+    // The token that launch_argmax found, once its streams are done.
+    int greedy_token(int slot) {
+        constexpr int GROUP_COLS = VOCAB / ARGMAX_GROUPS;
+        Pick* picks = picks_.get() + slot * ARGMAX_GROUPS;
+        // Each card counts from its own first column.
+        for (const HeadShare& share : head_)
+            for (int i = 0; i < share.view.cols / GROUP_COLS; ++i) {
+                Pick& pick = picks[share.first / GROUP_COLS + i];
+                if (pick.index >= 0) pick.index += share.first;
+            }
+        return best_pick(picks, ARGMAX_GROUPS);
     }
     // Goes back to the latest known state at or before `limit`, given that the
     // first `common` cached tokens are still wanted. Returns its position.
@@ -893,21 +941,9 @@ private:
             return 0;
         }
         if (sampling.temperature > 0) return sample(read_logits(row), sampling, random);
-        constexpr int GROUP_COLS = VOCAB / ARGMAX_GROUPS;
-        for (const HeadShare& share : head_) {
-            const int cols = share.view.cols;
-            HIP_CHECK(hipSetDevice(share.device));
-            argmax<<<cols / GROUP_COLS, 256, 0, share.queue->stream>>>(share.logits + size_t(row) * cols, cols, picks_.get() + share.first / GROUP_COLS);
-        }
+        launch_argmax(row, 0);
         for (const HeadShare& share : head_) HIP_CHECK(hipStreamSynchronize(share.queue->stream));
-        HIP_CHECK(hipSetDevice(0));
-        // Each card counts from its own first column.
-        for (const HeadShare& share : head_)
-            for (int i = 0; i < share.view.cols / GROUP_COLS; ++i) {
-                Pick& pick = picks_[share.first / GROUP_COLS + i];
-                if (pick.index >= 0) pick.index += share.first;
-            }
-        return best_pick(picks_.get(), ARGMAX_GROUPS);
+        return greedy_token(0);
     }
     const bool profile_ = getenv("PROFILE_BLOCKS") != nullptr;
     // Most drafts per step of a chat that generates alone, and of each of two that share their steps. The others are the least probabilities, in percent, of the first draft to
@@ -1029,6 +1065,7 @@ private:
     static constexpr int ARGMAX_GROUPS = 64;
     HostBuffer<Pick> picks_;
     HostBuffer<Mass> masses_;
+    SharedDrafter shared_drafter_{};
     float *qkv_, *q_norm_, *iq_, *kw_, *ik_, *index_weights_, *scores_, *q_scales_, *attention_, *attention_weights_, *attention_totals_;
     unsigned char* index_q_;
     int *selected_, *topk_counts_, *topk_histogram_;
@@ -1665,8 +1702,8 @@ private:
         for (int card = 0; card < cards; ++card) { fitq::FitqDeviceLinear dl; if (fitq_active_provider() && fitq_prov_->get_head_linear(card, dl)) { fitq_head_[size_t(card)].dl = dl; fitq_head_[size_t(card)].active = true; } }
         HIP_CHECK(hipSetDevice(0));
         head_input_ready_ = event();
-        picks_ = host_buffer<Pick>(ARGMAX_GROUPS);
-        masses_ = host_buffer<Mass>(ARGMAX_GROUPS);
+        picks_ = host_buffer<Pick>(DRAFT_CHATS * ARGMAX_GROUPS);
+        masses_ = host_buffer<Mass>(DRAFT_CHATS * ARGMAX_GROUPS);
         qkv_ = r0.buffer("qkv", T * (Q + 2 * KV));
         selected_ = reinterpret_cast<int*>(r0.buffer("selected", T * TOPK));
         q_norm_ = r0.buffer("q_norm", T * H);
@@ -1781,7 +1818,6 @@ private:
         // writes are only placeholders for those of choose_experts.
         const size_t table_bytes = engine::exl3_table_bytes(ROUTED);
         std::vector<char> tables(2 * table_bytes);
-        d.tables = reinterpret_cast<char*>(r0.buffer("draft_tables", tables.size() / sizeof(float)));
         auto table = [&](const engine::Exl3View& view, size_t offset) {
             std::array<engine::Exl3View, ROUTED> views;
             std::array<const engine::Exl3View*, ROUTED> pointers;
@@ -1792,9 +1828,6 @@ private:
             }
             return engine::exl3_table(pointers.data(), ROUTED, false, tables.data() + offset, d.tables + offset);
         };
-        d.w1_products = table(shape.w1, 0);
-        d.w2_products = table(shape.w2, table_bytes);
-        HIP_CHECK(hipMemcpy(d.tables, tables.data(), tables.size(), hipMemcpyHostToDevice));
         d.first_input = reinterpret_cast<const int*>(upload("draft_first_input", std::vector<int>(ROUTED)));
         d.cached = std::min(max_seq_, Drafter::MAX_CACHED);
         d.kv = reinterpret_cast<unsigned char*>(r0.buffer("draft_kv", sessions_.size() * d.cached * (512 / sizeof(float))));
@@ -1803,24 +1836,59 @@ private:
         d.x = r0.buffer("draft_x", T * H);
         d.normed = r0.buffer("draft_normed", T * H);
         d.keys_values = r0.buffer("draft_keys_values", T * 2 * KV);
-        d.query = r0.buffer("draft_query", Q);
-        d.attention = r0.buffer("draft_attention", Q);
-        d.update = r0.buffer("draft_update", H);
-        d.router_logits = r0.buffer("draft_router_logits", 512);
-        d.weights = r0.buffer("draft_weights", ROUTED);
-        d.latent = r0.buffer("draft_latent", LATENT);
-        d.expert_hidden = r0.buffer("draft_expert_hidden", ROUTED * MOE_INTERMEDIATE);
-        d.expert_outputs = r0.buffer("draft_expert_outputs", ROUTED * LATENT);
-        d.sum = r0.buffer("draft_sum", LATENT);
-        d.shared_hidden = r0.buffer("draft_shared_hidden", MOE_INTERMEDIATE);
-        d.shared = r0.buffer("draft_shared", H);
-        d.ids = reinterpret_cast<int*>(r0.buffer("draft_ids", ROUTED));
-        d.attended = reinterpret_cast<int*>(r0.buffer("draft_attended", TOPK));
         for (Session& session : sessions_) {
+            auto own = [&](const char* name, size_t count) { return r0.buffer(std::string(name) + std::to_string(session.index), count); };
+            d.tables = reinterpret_cast<char*>(own("draft_tables", tables.size() / sizeof(float)));
+            d.w1_products = table(shape.w1, 0);
+            d.w2_products = table(shape.w2, table_bytes);
+            HIP_CHECK(hipMemcpy(d.tables, tables.data(), tables.size(), hipMemcpyHostToDevice));
+            d.router_logits = own("draft_router_logits", 512);
+            d.weights = own("draft_weights", ROUTED);
+            d.expert_hidden = own("draft_expert_hidden", ROUTED * MOE_INTERMEDIATE);
+            d.expert_outputs = own("draft_expert_outputs", ROUTED * LATENT);
+            d.sum = own("draft_sum", LATENT);
+            d.ids = reinterpret_cast<int*>(own("draft_ids", ROUTED));
+            d.attended = reinterpret_cast<int*>(own("draft_attended", TOPK));
             session.drafter = d;
             session.drafter.kv += size_t(session.index) * d.cached * 512;
             session.drafter.kv_scales += size_t(session.index) * d.cached * 4;
         }
+        pack_drafter(r0, d);
+    }
+    // Packs the drafter's matrices into the memory of the BF16 ones that only generation steps use.
+    void pack_drafter(FullDevice& r0, const Drafter& d) {
+        struct Matrix { const char* name; const uint16_t* from; int rows, cols; Packed* to; int apart_from; const uint16_t* space; size_t offset; };
+        SharedDrafter& s = shared_drafter_;
+        const auto half = [](int rows, int cols) { return size_t(rows) * cols; };  // bytes of a packed matrix
+        const Matrix matrices[] = {
+            {"linear", d.linear, H, 2 * H, &s.linear, H, d.wq, 0},
+            {"wk", d.wk, KV, H, &s.wk, -1, d.wq, half(H, 2 * H)},
+            {"wv", d.wv, KV, H, &s.wv, -1, d.wq, half(H, 2 * H) + half(KV, H)},
+            {"wq", d.wq, Q, H, &s.wq, -1, d.wo, 0},
+            {"wo", d.wo, H, Q, &s.wo, -1, d.wo, half(Q, H)},
+            {"down", d.down, LATENT, H, &s.down, -1, d.down, 0},
+            {"up", d.up, H, LATENT, &s.up, -1, d.up, 0},
+            {"w1", d.w1, MOE_INTERMEDIATE, H, &s.w1, -1, d.w1, 0},
+            {"w2", d.w2, H, MOE_INTERMEDIATE, &s.w2, -1, d.w2, 0}};
+        static_assert(size_t(H) * 2 * H + 2 * size_t(KV) * H <= size_t(Q) * H * 2);
+        std::vector<PackedHost> packed;
+        for (const Matrix& m : matrices) packed.push_back(pack_weights(download(m.from, size_t(m.rows) * m.cols), m.rows, m.cols, m.apart_from));
+        for (size_t i = 0; i < packed.size(); ++i) {
+            const Matrix& m = matrices[i];
+            const PackedHost& p = packed[i];
+            char* w = reinterpret_cast<char*>(const_cast<uint16_t*>(m.space)) + m.offset;
+            HIP_CHECK(hipMemcpy(w, p.w.data(), p.w.size(), hipMemcpyHostToDevice));
+            auto floats = [&](const char* kind, const std::vector<float>& values) {
+                float* target = r0.buffer(std::string("draft_") + kind + m.name, values.size());
+                HIP_CHECK(hipMemcpy(target, values.data(), values.size() * sizeof(float), hipMemcpyHostToDevice));
+                return target;
+            };
+            *m.to = {reinterpret_cast<const int8_t*>(w), floats("scales_", p.scales), p.apart.empty() ? nullptr : floats("apart_", p.apart), m.rows, m.cols, m.apart_from};
+        }
+        for (Session& session : sessions_) for (const uint16_t** w : {&session.drafter.wq, &session.drafter.wo, &session.drafter.down, &session.drafter.up, &session.drafter.w1, &session.drafter.w2}) *w = nullptr;
+        auto rows = [&](const char* name, int width) { return r0.buffer(std::string("draft_shared_") + name, DRAFT_CHATS * width); };
+        s.query = rows("query", Q); s.attention = rows("attention", Q); s.update = rows("update", H);
+        s.latent = rows("latent", LATENT); s.shared_hidden = rows("hidden", MOE_INTERMEDIATE); s.shared = rows("output", H);
     }
     void build_plan() {
         const FullDevice& r0 = *devices_[0];

@@ -3,7 +3,7 @@
 This is [nemochonk-engine](https://github.com/BeebroxAI/nemochonk-engine) P45 with support for FITQ2 weights.
 
 > **Experimental.** The full model runs with FITQ2 on the machine described below. It is faster than EXL3 there with
-> long prompts, one chat and two chats. The lead in a single chat is only about 3%, and prompts of up to about 1,024 tokens take about as long as with EXL3. Use this fork to try the FITQ2 weights or to work on the kernels.
+> long prompts, one chat and two chats. The chat figures of EXL3 are from before the drafter became faster, which would help EXL3 as well. Prompts of up to about 1,024 tokens take about as long as with EXL3. Use this fork to try the FITQ2 weights or to work on the kernels.
 
 Tokens per second on that machine, 27 to 29 December 2026:
 
@@ -14,17 +14,17 @@ Tokens per second on that machine, 27 to 29 December 2026:
 | Prompt of about 4,096 tokens | 979 | 1,037 |
 | Prompt of about 8,192 tokens | 914 | 1,115 |
 | Document of 17,770 tokens, repeated until the GPUs are warm | 913 | 1,042 |
-| Prompt of 32,768 filler words, repeated until the GPUs are warm | 1,141 | 1,176 |
-| One chat | 59.4 | 60.9 |
-| Two chats together | 75.8 | 83.7 |
+| Prompt of 32,768 filler words, repeated until the GPUs are warm | 1,141 | 1,174 |
+| One chat | 59.4 | 62.7 |
+| Two chats together | 75.8 | 90.7 |
 
-The first four rows are medians of three prompts, measured with the version before this one. FITQ2 used `PREFILL_LANES=3`; EXL3 is shown with its better
+The first four rows are medians of three prompts, measured with an earlier version. FITQ2 used `PREFILL_LANES=3`; EXL3 is shown with its better
 setting of two or three chunks per row. Single runs differ by up to 40%, and EXL3 got slower from run to run, so these rows are only a rough comparison.
 The two warm prompt rows are means of three runs with
 this version. Both engines used `PREFILL_LANES=3` there; EXL3 ran with 786,432 positions instead of 1,048,576, because the third chunk does not fit safely
 otherwise. With its default of two chunks EXL3 reached 852 and 1,113. The chat rows are means over 16 chats of 192
-tokens, one at a time and in 8 pairs, two rounds each. EXL3 and FITQ2 ran one after the other, not alternating. Both ran in this engine, and each chat row
-shows EXL3 with its better setting: up to two drafts with one chat, one draft with two chats. Its other results were 58.8 with one chat and one draft, and
+tokens, one at a time and in 8 pairs, two rounds each. EXL3 and FITQ2 ran one after the other, not alternating. EXL3 ran in an earlier version of this engine,
+without the 8-bit drafter and shared drafting. Each chat row shows EXL3 with its better setting: up to two drafts with one chat, one draft with two chats. Its other results were 58.8 with one chat and one draft, and
 69.8 with two chats and two drafts. FITQ2 used up to two drafts in both rows.
 
 Accuracy has only been compared with both the original model and EXL3 on one prompt. The mean KL divergence is 0.0074, against 0.0149 for EXL3, but the most likely
@@ -62,12 +62,16 @@ two drafts, alone and in pairs. Four settings control it:
 | `DRAFT_SECOND_FROM` | 70 | least probability of the first draft, in percent, for drafting a second |
 | `DRAFT_BOTH_FROM` | 40 | least probability of both drafts together, in percent, for using the second |
 
+The drafter's large matrices are packed to 8 bits when the engine starts, and two chats draft together, so that these matrices and the output matrix are
+read once for both. In 48 chats 8 bits changed the share of right first drafts from 71.1% to 70.8%.
+
 Without `K5_PLAN_JSON` the engine uses only the EXL3 files, like the original.
 
 | Path | Contents |
 |---|---|
 | `src/fitq2/` | loader, Hadamard rotation, matrix and expert kernels, placement and routing |
 | `src/full_model.hip` | the engine with the FITQ2 path added |
+| `src/mtp_shared.hip` | the 8-bit drafter that serves both chats at once |
 | `full/fitq2-plan.json` | which layers stay in EXL3 and which GPU holds each expert |
 | `full/fitq2-data.json` | sizes and offsets of the FITQ2 tensors for that plan |
 
