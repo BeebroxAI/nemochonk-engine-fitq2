@@ -3,7 +3,7 @@
 This is [nemochonk-engine](https://github.com/BeebroxAI/nemochonk-engine) P45 with support for FITQ2 weights.
 
 > **Experimental.** The full model runs with FITQ2 on the machine described below. It is faster than EXL3 there with
-> long prompts, one chat and two chats. The lead is about 4% with one chat and 14% with two. Prompts of up to about 1,024 tokens take about as long as with EXL3. Use this fork to try the FITQ2 weights or to work on the kernels.
+> long prompts, one chat and two chats. The lead is about 9% with one chat and 16% with two, but EXL3 was measured without the newest change, see below. Prompts of up to about 1,024 tokens take about as long as with EXL3. Use this fork to try the FITQ2 weights or to work on the kernels.
 
 Tokens per second on that machine, 27 to 29 December 2026:
 
@@ -13,18 +13,18 @@ Tokens per second on that machine, 27 to 29 December 2026:
 | Prompt of about 1,024 tokens | 766 | 778 |
 | Prompt of about 4,096 tokens | 979 | 1,037 |
 | Prompt of about 8,192 tokens | 914 | 1,115 |
-| Document of 17,770 tokens, repeated until the GPUs are warm | 913 | 1,035 |
-| Prompt of 32,768 filler words, repeated until the GPUs are warm | 1,141 | 1,174 |
-| One chat | 62.6 | 65.4 |
-| Two chats together | 82.1 | 93.6 |
+| Document of 17,770 tokens, repeated until the GPUs are warm | 913 | 1,039 |
+| Prompt of 32,768 filler words, repeated until the GPUs are warm | 1,141 | 1,185 |
+| One chat | 62.6 | 68.3 |
+| Two chats together | 82.1 | 95.6 |
 
 The first four rows are medians of three prompts, measured with an earlier version. FITQ2 used `PREFILL_LANES=3`; EXL3 is shown with its better
 setting of two or three chunks per row. Single runs differ by up to 40%, and EXL3 got slower from run to run, so these rows are only a rough comparison.
 The two warm prompt rows are means of three runs with
 this version. Both engines used `PREFILL_LANES=3` there; EXL3 ran with 786,432 positions instead of 1,048,576, because the third chunk does not fit safely
 otherwise. With its default of two chunks EXL3 reached 852 and 1,113. The chat rows are means over 16 chats of 192
-tokens, one at a time and in 8 pairs, two rounds each. EXL3 and FITQ2 ran one after the other, not alternating. Both ran in this version of the engine
-with all 512 experts of the drafter and 851,968 positions. Each chat row shows EXL3 with its better setting: up to two drafts with one chat, one draft with two chats. Its other results were 60.9 with one chat and one draft, and
+tokens, one at a time and in 8 pairs, two rounds each. EXL3 and FITQ2 ran one after the other, not alternating. EXL3 ran in the version before this one
+with all 512 experts of the drafter and 851,968 positions, FITQ2 in this version with 786,432. This version computes one attention matrix of 16 blocks on the second R9700 during chats, for FITQ2 only. Each chat row shows EXL3 with its better setting: up to two drafts with one chat, one draft with two chats. Its other results were 60.9 with one chat and one draft, and
 75.8 with two chats and two drafts. FITQ2 used up to two drafts in both rows.
 
 Accuracy has only been compared with both the original model and EXL3 on one prompt. The mean KL divergence is 0.0074, against 0.0149 for EXL3, but the most likely
@@ -33,7 +33,7 @@ token agrees on 98.2% of positions, against 99.3% for EXL3. One prompt is too li
 ## FITQ2
 
 It runs as a hybrid: 24 of the 36 expert layers and 413 other matrices come from the 3.5-bit FITQ2 files, the other 12 expert layers stay in 3.0-bit EXL3.
-That is what fits into the memory of these three GPUs with 851,968 positions and all 512 experts of the drafter. **Both sets of model files are needed.**
+That is what fits into the memory of these three GPUs with 786,432 positions and all 512 experts of the drafter. **Both sets of model files are needed.**
 
 The FITQ2 files are [Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw)
 at revision `382e7a98a2a53b4e49c1c2e84782aa638bafaaef`, 183 GB. The EXL3 files are described [below](#model-files).
@@ -65,7 +65,7 @@ two drafts, alone and in pairs. Four settings control it:
 The drafter's large matrices are packed to 8 bits when the engine starts, and two chats draft together, so that these matrices and the output matrix are
 read once for both. In 48 chats 8 bits changed the share of right first drafts from 71.1% to 70.8%.
 
-All 512 experts of the drafter are loaded instead of 256. That needs 1.2 GiB on the first R9700, so the context is 851,968 positions instead of 1,048,576.
+All 512 experts of the drafter are loaded instead of 256. That needs memory on the first R9700, and so do the experts that made room on the second one for the 16 copied attention matrices (`keys_on_card1` in the plan). The context is therefore 786,432 positions instead of 1,048,576.
 In 16 chats, right drafts rose from 1,505 of 2,222 to 1,584 of 2,203. For the longer context, build a manifest with `--draft-experts 256` and set
 `NEMO_MAX_SEQ=1048576`.
 
@@ -140,7 +140,7 @@ SIGTERM or Ctrl+C cancels the running requests, frees the GPUs and ends the proc
 | `--host` | `0.0.0.0` | address to listen on. There is no login, so use `127.0.0.1` outside a trusted network |
 | `--port` | `8731` | port |
 | `NEMO_MODEL_DIR` | `~/models/nemochonk-full` | folder of the model files |
-| `NEMO_MAX_SEQ` | `851968` | positions that the two chats share |
+| `NEMO_MAX_SEQ` | `786432` | positions that the two chats share |
 
 Only one program may use the GPUs at a time. The engine holds `/var/tmp/nemochonk-gpu.lock`; a second one waits for it.
 

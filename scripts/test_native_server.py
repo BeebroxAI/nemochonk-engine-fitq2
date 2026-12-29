@@ -34,7 +34,7 @@ def chat(text, tokens=3, stream=False):
 def main():
     models, _ = request("/v1/models")
     assert models["data"][0]["id"] == "nemochonk-native"
-    assert models["data"][0]["max_model_len"] == 851968
+    assert models["data"][0]["max_model_len"] == 786432
     first, first_s = chat("The capital of France is")
     assert first["usage"]["completion_tokens"] == 3
     assert first["created"] > 1_700_000_000

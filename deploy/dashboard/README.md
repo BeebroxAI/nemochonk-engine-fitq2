@@ -7,7 +7,7 @@ The checkpoint remains loaded between requests. Two requests run at a time; more
 - `chat_template_kwargs` accepts `enable_thinking`, `thinking` (true or false) and `thinking_mode` (`enabled` or `disabled`). Turning thinking off equals `reasoning_effort: "none"`.
 - Decoding is greedy unless `temperature` is above 0; `top_p`, `min_p` and `seed` are supported. Unsupported parameters, such as `stop` or `frequency_penalty`, return status 400.
 - A follow-up request reuses the state of the tokens it shares with earlier ones; `usage.prompt_tokens_details.cached_tokens` tells how many. This needs the assistant message sent back unchanged, including `reasoning_content`. `"cache_prompt": false` turns it off.
-- The context has 851,968 tokens for prompt plus output (`NEMO_MAX_SEQ`). One chat can use all of it, two chats about 426k each. A chat that needs more than its half waits until the other one is idle.
+- The context has 786,432 tokens for prompt plus output (`NEMO_MAX_SEQ`). One chat can use all of it, two chats about 393k each. A chat that needs more than its half waits until the other one is idle.
 - Without `max_tokens`, a request generates at most 32,768 tokens.
 - Beyond about 260,000 tokens the model starts to mix up facts.
 - `min_tokens` keeps generation going past an end-of-sequence token until that many tokens exist, and `ignore_eos` until `max_tokens`. The end-of-sequence token is still generated, so text after it may start a new turn; use these for speed tests only.

@@ -49,8 +49,11 @@ using FitqAttnTable = fitq::k5::FitqAttnTable;
 using FitqExpertLayerTable = fitq::k5::FitqExpertLayerTable;
 struct Expert { int device; engine::Exl3View w1, w2; };
 // Everything a token needs from one block, resolved once after loading.
+// A second copy of a GDP block's key projection on the other R9700, for generation steps.
+struct KeysCopy { fitq::FitqDeviceLinear dl{}; hipEvent_t input_ready = nullptr, done = nullptr; };
 struct BlockPlan {
     int id, layer;
+    std::shared_ptr<KeysCopy> keys;  // null: they run with the other projections
     bool dsa, indexer, moe, dense;
     Connection attention, ffn;
     engine::Exl3View wq, wk, wv, wo;
@@ -589,6 +592,7 @@ private:
     uint64_t clock_ = 0;
     char* gdp_state_ = nullptr;  // of each session
     size_t gdp_state_bytes_ = 0;
+    std::set<int> keys_on_card1_;  // layers
 
     int position() const { return session_->cached.size(); }
     // Moves the first `count` DSA rows from row `base` on to row 0.
@@ -1117,6 +1121,7 @@ private:
     std::vector<Lane> lanes_;
     Lane* last_lane_ = nullptr;  // of the call that ended last
 
+    static constexpr const char* DRAFT_TENSORS[] = {"w1.trellis", "w1.suh", "w1.svh", "w2.trellis", "w2.suh", "w2.svh"};
     static std::string draft_expert_name(int expert) { return "mtp_layers.0.experts." + std::to_string(expert) + "."; }
     void projection(const std::string& prefix, int device = 0) {
         for (const char* suffix : {".trellis", ".suh", ".svh"}) devices_[device]->load(source_, prefix + suffix);
@@ -1139,6 +1144,7 @@ private:
         auto rc = pj.at("routes_counts").get<std::vector<uint64_t>>();
         auto rt = pj.at("routes_tokens").get<std::vector<int>>();
         uint64_t t_slice = pj.value("t_slice", uint64_t(263));
+        for (int layer : pj.value("keys_on_card1", std::vector<int>())) keys_on_card1_.insert(layer);
         const uint64_t ws_cap_dev = fitq::k5::K5_GIB / 4ull;
         double hcap_gib = double(halo_cap_bytes) / double(fitq::k5::K5_GIB);
         int64_t halo_ws_st_cap = int64_t(std::llround((data.halo_max_gib - hcap_gib) * double(fitq::k5::K5_GIB)));
@@ -1618,6 +1624,7 @@ private:
             std::cout << "\n";
         }
         if (!drafting_) return;
+        std::vector<std::string> names;  // of the drafter's experts
         for (const char* name : {"mtp_linear.weight", "mtp_norm_e.weight", "mtp_norm_h.weight", "mtp_norm.weight"}) r0.load(source_, name);
         for (const char* name : {"attention_norm.weight", "attention.wq.weight", "attention.wk.weight", "attention.wv.weight",
              "attention.wo.weight", "ffn_norm.weight", "gate.weight", "router_biases", "routed_expert_down_proj.weight",
@@ -1626,7 +1633,19 @@ private:
         for (int expert = 0; expert < 512; ++expert) {
             const std::string prefix = draft_expert_name(expert);
             if (!source_.contains(prefix + "w1.trellis")) continue;
+            if (!r0.slab) { for (const char* suffix : DRAFT_TENSORS) names.push_back(prefix + suffix); continue; }
             projection(prefix + "w1"); projection(prefix + "w2");
+        }
+        size_t bytes = 0;
+        for (const std::string& name : names) bytes += (source_.at(name).size + 255) & ~size_t(255);
+        if (!bytes) return;
+        char* space = reinterpret_cast<char*>(r0.buffer("draft_expert_weights", bytes / sizeof(float)));
+        for (const std::string& name : names) {
+            const size_t size = source_.at(name).size;
+            source_.copy(name, space, r0.compute, 0);
+            r0.weights[name] = space;
+            r0.weight_sizes[name] = size;
+            space += (size + 255) & ~size_t(255);
         }
     }
     void allocate_state() {
@@ -1805,6 +1824,7 @@ private:
             }
             shape = experts[expert] = {projection_view(r0, prefix + "w1", LATENT, MOE_INTERMEDIATE),
                                        projection_view(r0, prefix + "w2", MOE_INTERMEDIATE, LATENT)};
+            if (!r0.slab) for (const char* suffix : DRAFT_TENSORS) r0.weights.erase(prefix + suffix);
         }
         auto upload = [&](const char* name, const auto& values) {
             const size_t bytes = values.size() * sizeof(values[0]);
@@ -1890,6 +1910,33 @@ private:
         s.query = rows("query", Q); s.attention = rows("attention", Q); s.update = rows("update", H);
         s.latent = rows("latent", LATENT); s.shared_hidden = rows("hidden", MOE_INTERMEDIATE); s.shared = rows("output", H);
     }
+    std::shared_ptr<KeysCopy> copy_keys(const BlockPlan& p) {
+        const fitq::FitqDeviceLinear& from = p.fitq_attn->wk.dl;
+        if (router_device_ != 1 || p.dsa || !p.fitq_attn->wk.active || !from.s_in_bits || !from.s_out_bits) throw std::runtime_error("keys_on_card1: layer " + std::to_string(p.layer) + " cannot be split");
+        auto keys = std::make_shared<KeysCopy>();
+        keys->dl = from;
+        const size_t sizes[] = {size_t(from.K / 16) * (from.N / 16) * from.W * 4, size_t(from.N) * 4, size_t(from.K) / 8, size_t(from.N) / 8};
+        const void* parts[] = {from.streams, from.s_row, from.s_in_bits, from.s_out_bits};
+        size_t offsets[4], bytes = 0;
+        for (int i = 0; i < 4; ++i) offsets[i] = bytes, bytes += (sizes[i] + 255) & ~size_t(255);
+        char* to = reinterpret_cast<char*>(devices_[1]->buffer("keys_copy_" + std::to_string(p.layer), bytes / sizeof(float)));
+        std::vector<char> host;
+        for (int i = 0; i < 4; ++i) {
+            host.resize(sizes[i]);
+            HIP_CHECK(hipSetDevice(0));
+            HIP_CHECK(hipMemcpy(host.data(), parts[i], sizes[i], hipMemcpyDeviceToHost));
+            HIP_CHECK(hipSetDevice(1));
+            HIP_CHECK(hipMemcpy(to + offsets[i], host.data(), sizes[i], hipMemcpyHostToDevice));
+        }
+        keys->dl.streams = reinterpret_cast<const uint32_t*>(to + offsets[0]);
+        keys->dl.s_row = reinterpret_cast<const float*>(to + offsets[1]);
+        keys->dl.s_in_bits = reinterpret_cast<const uint8_t*>(to + offsets[2]);
+        keys->dl.s_out_bits = reinterpret_cast<const uint8_t*>(to + offsets[3]);
+        keys->done = event();
+        HIP_CHECK(hipSetDevice(0));
+        keys->input_ready = event();
+        return keys;
+    }
     void build_plan() {
         const FullDevice& r0 = *devices_[0];
         if (!block_only_) {
@@ -1952,6 +1999,7 @@ private:
                 p.fitq_attn->active = true;
                 auto reg_fa = [&](const char* nm, fitq::k5::FitqAttnLinear& dst) { fitq::FitqDeviceLinear dl; if (fitq_prov_->get_nonexp_linear(a + nm + ".weight", dl)) { dst.dl = dl; dst.active = true; } };
                 reg_fa("wq", p.fitq_attn->wq); reg_fa("wk", p.fitq_attn->wk); reg_fa("wv", p.fitq_attn->wv); reg_fa("wo", p.fitq_attn->wo); reg_fa("wo_gate", p.fitq_attn->wo_gate); reg_fa("indexer.wq_b", p.fitq_attn->index_wq);
+                if (keys_on_card1_.count(p.layer)) p.keys = copy_keys(p);
                 p.fitq_mlp = std::make_shared<fitq::k5::FitqMlpTable>();
                 p.fitq_mlp->active = true;
             }
@@ -2216,6 +2264,17 @@ private:
             else { cov_note_exl3_replaced(); linear(trunk_, p.wo, tokens, attention_, update_); }
         } else {
             if (p.fitq_attn->wq.active && p.fitq_attn->wk.active && p.fitq_attn->wv.active && p.fitq_attn->wo_gate.active) {
+                const bool split = p.keys && tokens <= fitq::K3_SMALL_STEP;
+                if (split) {
+                    HIP_CHECK(hipEventRecord(p.keys->input_ready, stream));
+                    HIP_CHECK(hipSetDevice(1));
+                    HIP_CHECK(hipStreamWaitEvent(router_.stream, p.keys->input_ready, 0));
+                    fitq_linear_exec(p.keys->dl, tokens, normed_, gk_, false, 1, router_.stream, false, false, p.layer, ".attention.wk.weight");
+                    HIP_CHECK(hipEventRecord(p.keys->done, router_.stream));
+                    HIP_CHECK(hipSetDevice(0));
+                    fitq_fan_exec({{p.fitq_attn->wq.dl, gq_, ".attention.wq.weight"}, {p.fitq_attn->wv.dl, gv_, ".attention.wv.weight"},
+                                   {p.fitq_attn->wo_gate.dl, gdp_gate_, ".attention.wo_gate.weight"}}, tokens, normed_, trunk_.stream, p.layer);
+                } else
                 fitq_fan_exec({{p.fitq_attn->wq.dl, gq_, ".attention.wq.weight"}, {p.fitq_attn->wk.dl, gk_, ".attention.wk.weight"},
                                {p.fitq_attn->wv.dl, gv_, ".attention.wv.weight"}, {p.fitq_attn->wo_gate.dl, gdp_gate_, ".attention.wo_gate.weight"}},
                               tokens, normed_, trunk_.stream, p.layer);
@@ -2229,6 +2288,7 @@ private:
             }
             dense(stream, tokens, p.w_decay, normed_, decay_, 40);
             dense(stream, tokens, p.w_beta, normed_, beta_, 120);
+            if (p.keys && tokens <= fitq::K3_SMALL_STEP) HIP_CHECK(hipStreamWaitEvent(stream, p.keys->done, 0));
             for (const Part& part : parts) {
                 const Session& s = *part.session;
                 const size_t own = s.index * (gdp_state_bytes_ / sizeof(float)), row = part.row;
