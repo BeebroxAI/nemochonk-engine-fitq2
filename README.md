@@ -82,6 +82,9 @@ Without `K5_PLAN_JSON` the engine uses only the EXL3 files, like the original.
 `build/fitq2_prompt_bench` compares the matrix kernels with a slow reference on random weights and prints their times. The other FITQ2 tests need
 extracts of the model files and are not included. There is no release archive of this fork.
 
+[docs/bandwidth-map.html](docs/bandwidth-map.html) is a searchable report of the memory bandwidth each kernel uses while writing answers, and of where the GPUs wait.
+Download it and open it in a browser. It was recorded with an earlier build than the current one.
+
 The rest of this page describes the original engine.
 
 ## The original engine
