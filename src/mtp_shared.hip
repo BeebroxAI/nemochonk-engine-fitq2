@@ -90,6 +90,11 @@ inline PackedHost pack_weights(const std::vector<uint16_t>& bf, int rows, int co
 struct SharedDrafter {
     Packed linear, wq, wk, wv, wo, down, up, w1, w2;
     float *query, *attention, *update, *latent, *shared_hidden, *shared;  // DRAFT_CHATS rows each
+    // The experts in FITQ2, null if they are in EXL3. They run on R9700-0's expert queue, whose scratch they use; it is idle between steps.
+    const fitq::FitqDeviceExpertPair* fitq_experts = nullptr;
+    int fitq_code = 0;
+    hipStream_t expert_stream = nullptr;
+    hipEvent_t routed = nullptr, experts_done = nullptr;
 };
 // One chat's part of a round: `count` rows from `row` on, whose first has position `first`. `d` has this chat's cache, and
 // tables, ids and expert buffers that no other part of the round uses.
@@ -131,12 +136,35 @@ inline void draft_last_shared(const SharedDrafter& s, const DraftPart* parts, in
         route_top10_fast<<<1, 32, 0, stream>>>(own.router_logits, own.biases, own.ids, own.weights);
     }
     launch_packed(stream, n, s.down, d.normed, last, s.latent, slot);
+    if (s.fitq_experts) {
+        HIP_CHECK(hipSetDevice(0));  // the launch finds its scratch by the current device
+        HIP_CHECK(hipEventRecord(s.routed, stream));
+        HIP_CHECK(hipStreamWaitEvent(s.expert_stream, s.routed, 0));
+        for (int i = 0; i < n; ++i) {
+            const Drafter& own = *parts[i].d;
+            fitq::FitqExpertBatch batch{};
+            batch.expert_table = s.fitq_experts;
+            batch.max_experts = 512;
+            batch.d_expert_ids = own.ids;
+            batch.x_latent = s.latent + i * LATENT;
+            batch.y_latent_out = own.expert_outputs;
+            batch.T = 1;
+            batch.topk = own.ROUTED;
+            batch.m_l_hint = MOE_INTERMEDIATE;
+            batch.code_id = s.fitq_code;
+            if (const int code = fitq::fitq_experts_launch(&batch, 1, 0, s.expert_stream)) throw std::runtime_error("drafter experts: launch failed, code " + std::to_string(code));
+        }
+        HIP_CHECK(hipEventRecord(s.experts_done, s.expert_stream));
+        HIP_CHECK(hipStreamWaitEvent(stream, s.experts_done, 0));
+    }
     for (int i = 0; i < n; ++i) {
         const Drafter& own = *parts[i].d;
         float* latent = s.latent + i * LATENT;
-        choose_experts<<<1, 32, 0, stream>>>(own.experts, own.ids, own.tables, engine::exl3_table_bytes(own.ROUTED));
-        engine::exl3_matmul(own.w1_products, latent, own.first_input, own.expert_hidden, nullptr, stream, scratch, engine::Exl3Output::Activated);
-        engine::exl3_matmul(own.w2_products, own.expert_hidden, nullptr, own.expert_outputs, nullptr, stream, scratch, engine::Exl3Output::Bf16);
+        if (!s.fitq_experts) {
+            choose_experts<<<1, 32, 0, stream>>>(own.experts, own.ids, own.tables, engine::exl3_table_bytes(own.ROUTED));
+            engine::exl3_matmul(own.w1_products, latent, own.first_input, own.expert_hidden, nullptr, stream, scratch, engine::Exl3Output::Activated);
+            engine::exl3_matmul(own.w2_products, own.expert_hidden, nullptr, own.expert_outputs, nullptr, stream, scratch, engine::Exl3Output::Bf16);
+        }
         route_sum<<<LATENT / 256, 256, 0, stream>>>(own.expert_outputs, own.weights, own.sum, own.ROUTED, LATENT);
         rms_norm<<<1, 256, 0, stream>>>(own.sum, own.expert_norm, latent, LATENT);
     }

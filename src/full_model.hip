@@ -1122,6 +1122,8 @@ private:
     Lane* last_lane_ = nullptr;  // of the call that ended last
 
     static constexpr const char* DRAFT_TENSORS[] = {"w1.trellis", "w1.suh", "w1.svh", "w2.trellis", "w2.suh", "w2.svh"};
+    static constexpr const char* DRAFT_INPUT_SIGNS = "mtp_layers.0.experts.gate_up.signs";
+    static constexpr const char* FITQ_DRAFT_TENSORS[] = {"gate_up.streams", "gate_up.s_row", "gate_up.out_signs", "down.streams", "down.s_row", "down.out_signs", "down.signs"};
     static std::string draft_expert_name(int expert) { return "mtp_layers.0.experts." + std::to_string(expert) + "."; }
     void projection(const std::string& prefix, int device = 0) {
         for (const char* suffix : {".trellis", ".suh", ".svh"}) devices_[device]->load(source_, prefix + suffix);
@@ -1527,6 +1529,7 @@ private:
                 fbg.T = nprod;
                 fbg.topk = 1;
                 fbg.m_l_hint = m_hint_local;
+                fbg.code_id = first.gate_up.code_id;
                 fbg.h_expert_ids = h_eids;
                 rc_g = fitq::fitq_experts_launch_grouped_bf16(&fbg, x_bf16_direct,
                                                               d_tok, static_cast<uint16_t*>(v.outputs_ptr), d_slot, 0, stream);
@@ -1543,6 +1546,7 @@ private:
                 fb.T = nprod;
                 fb.topk = 1;
                 fb.m_l_hint = m_hint_local;
+                fb.code_id = first.gate_up.code_id;
                 int rc_u = fitq::fitq_experts_launch_bf16_direct(&fb, static_cast<const uint16_t*>(v.lane_latents_host),
                                                                  d_tok, static_cast<uint16_t*>(v.outputs_ptr), d_slot, 0, stream);
                 if (rc_u != 0) throw std::runtime_error("fitq_experts_launch_bf16_direct failed rc=" + std::to_string(rc_u));
@@ -1570,7 +1574,7 @@ private:
             // Every call reads it, so it must not be swapped out.
             if (mlock(token_table_.data(), token_table_.size())) std::cerr << "cannot lock the token table in memory\n";
             for (const char* name : {"norm.weight", "wide_residual_readout.read_logit"}) r0.load(source_, name);
-            for (int card = 0; card < source_.at("output.trellis").cards; ++card) { if (!fitq_nonexp_item_active("output.weight")) projection("output", card); }
+            if (!fitq_nonexp_item_active("output.weight")) for (int card = 0; card < source_.at("output.trellis").cards; ++card) projection("output", card);
         }
         for (const Block& b : blocks_) {
             std::string a = "layers." + std::to_string(b.attention) + ".";
@@ -1632,6 +1636,11 @@ private:
             r0.load(source_, std::string("mtp_layers.0.") + name);
         for (int expert = 0; expert < 512; ++expert) {
             const std::string prefix = draft_expert_name(expert);
+            if (source_.contains(prefix + "gate_up.streams")) {
+                if (!expert) names.push_back(DRAFT_INPUT_SIGNS);
+                for (const char* suffix : FITQ_DRAFT_TENSORS) names.push_back(prefix + suffix);
+                continue;
+            }
             if (!source_.contains(prefix + "w1.trellis")) continue;
             if (!r0.slab) { for (const char* suffix : DRAFT_TENSORS) names.push_back(prefix + suffix); continue; }
             projection(prefix + "w1"); projection(prefix + "w2");
@@ -1710,7 +1719,7 @@ private:
         normed_ = r0.buffer("normed", T * H);
         update_ = r0.buffer("mixer_update", T * H);
         head_input_ = r0.buffer("head_input", T * H);
-        const int cards = block_only_ ? 0 : source_.at("output.trellis").cards;
+        const int cards = block_only_ ? 0 : fitq_nonexp_item_active("output.weight") ? 2 : source_.at("output.trellis").cards;
         for (int card = 0; card < cards; ++card) {
             FullDevice& d = *devices_[card];
             const int cols = VOCAB / cards;
@@ -1791,6 +1800,47 @@ private:
             }
         }
     }
+    // Fills the table of the drafter's FITQ2 experts, whose weights load() has put into one allocation.
+    void load_fitq_drafter(FullDevice& r0) {
+        if (!fitq_active_provider()) throw std::runtime_error("the drafter's FITQ2 experts need K5_PLAN_JSON");
+        std::vector<fitq::FitqDeviceExpertPair> table(512);
+        const auto at = [&](const std::string& name) { return r0.weights.at(name); };
+        const size_t tiles = size_t(MOE_INTERMEDIATE / 16) * (LATENT / 16);
+        const int words = int(r0.weight_sizes.at(draft_expert_name(0) + "gate_up.streams") / (tiles * 4));
+        const fitq::CodeSpec* code = nullptr;
+        for (int id : {fitq::CODE_FQ3P5, fitq::CODE_FQ3, fitq::CODE_FQ2}) if (fitq::code_spec_by_id(id)->W == words) code = fitq::code_spec_by_id(id);
+        if (!code) throw std::runtime_error("no kernel for the code of the drafter's experts");
+        for (int expert = 0; expert < 512; ++expert) {
+            const std::string prefix = draft_expert_name(expert);
+            const auto matrix = [&](const std::string& name, const std::string& signs, int n, int k) {
+                const size_t want[] = {tiles * code->W * 4, size_t(n) * 4, size_t(n) / 8, size_t(k) / 8};
+                const std::string parts[] = {prefix + name + ".streams", prefix + name + ".s_row", prefix + name + ".out_signs", signs};
+                for (int i = 0; i < 4; ++i) if (r0.weight_sizes.at(parts[i]) != want[i]) throw std::runtime_error("wrong size: " + parts[i]);
+                fitq::FitqDeviceLinear m{};
+                m.streams = static_cast<const uint32_t*>(at(parts[0]));
+                m.s_row = static_cast<const float*>(at(parts[1]));
+                m.s_out_bits = static_cast<const uint8_t*>(at(parts[2]));
+                m.s_in_bits = static_cast<const uint8_t*>(at(parts[3]));
+                m.N = n; m.K = k; m.W = code->W; m.code_id = code->code_id;
+                m.rot_in = m.rot_out = 128;
+                m.unit = fitq::f32_from_hex(code->unit_hex);
+                m.centre = code->centre;
+                return m;
+            };
+            table[expert].gate_up = matrix("gate_up", DRAFT_INPUT_SIGNS, MOE_INTERMEDIATE, LATENT);
+            table[expert].down = matrix("down", prefix + "down.signs", LATENT, MOE_INTERMEDIATE);
+        }
+        const size_t bytes = table.size() * sizeof(table[0]);
+        float* target = r0.buffer("draft_fitq_experts", bytes / sizeof(float));
+        HIP_CHECK(hipMemcpy(target, table.data(), bytes, hipMemcpyHostToDevice));
+        SharedDrafter& s = shared_drafter_;
+        s.fitq_experts = reinterpret_cast<const fitq::FitqDeviceExpertPair*>(target);
+        s.fitq_code = code->code_id;
+        s.expert_stream = expert_queues_[0].stream;
+        HIP_CHECK(hipSetDevice(0));
+        s.routed = event();
+        s.experts_done = event();
+    }
     void build_drafter() {
         FullDevice& r0 = *devices_[0];
         const int T = batch_;
@@ -1816,7 +1866,10 @@ private:
         std::vector<float> biases = download(r0.f32weight(layer + "router_biases"), 512);
         std::vector<DraftExpert> experts(512);
         DraftExpert shape{};
+        const bool in_fitq = source_.contains(draft_expert_name(0) + "gate_up.streams");
+        if (in_fitq) load_fitq_drafter(r0);
         for (int expert = 0; expert < 512; ++expert) {
+            if (in_fitq) continue;
             const std::string prefix = draft_expert_name(expert);
             if (!source_.contains(prefix + "w1.trellis")) {
                 biases[expert] = -INFINITY;
@@ -1859,8 +1912,10 @@ private:
         for (Session& session : sessions_) {
             auto own = [&](const char* name, size_t count) { return r0.buffer(std::string(name) + std::to_string(session.index), count); };
             d.tables = reinterpret_cast<char*>(own("draft_tables", tables.size() / sizeof(float)));
-            d.w1_products = table(shape.w1, 0);
-            d.w2_products = table(shape.w2, table_bytes);
+            if (!in_fitq) {
+                d.w1_products = table(shape.w1, 0);
+                d.w2_products = table(shape.w2, table_bytes);
+            }
             HIP_CHECK(hipMemcpy(d.tables, tables.data(), tables.size(), hipMemcpyHostToDevice));
             d.router_logits = own("draft_router_logits", 512);
             d.weights = own("draft_weights", ROUTED);

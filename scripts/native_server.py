@@ -24,6 +24,7 @@ from tokenizers.decoders import DecodeStream
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_DIR = Path(os.environ.get("NEMO_MODEL_DIR", str(Path.home() / "models/nemochonk-full")))
+MANIFEST = Path(os.environ.get("NEMO_MANIFEST", str(ROOT / "full/full.manifest")))  # which file holds each tensor
 MODEL_ID = "nemochonk-native"
 GPU_LOCK = "/var/tmp/nemochonk-gpu.lock"  # held by every program that uses the GPUs
 MAX_SEQ = int(os.environ.get("NEMO_MAX_SEQ", "786432"))  # positions the chats share; one alone may use all
@@ -621,7 +622,7 @@ def main():
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8731)
     args = parser.parse_args()
-    engine = NativeEngine(ROOT / "build/libnemochonk.so", ROOT / "full/full.manifest", MODEL_DIR, ROOT / "full/blocks.tsv", MAX_SEQ)
+    engine = NativeEngine(ROOT / "build/libnemochonk.so", MANIFEST, MODEL_DIR, ROOT / "full/blocks.tsv", MAX_SEQ)
     server = make_server((args.host, args.port), engine)
 
     def run():

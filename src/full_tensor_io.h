@@ -1,6 +1,7 @@
 #pragma once
 #include "tensor_io.h"
 #include <algorithm>
+#include <cstring>
 #include <filesystem>
 #include <unordered_map>
 #include <array>
@@ -63,6 +64,17 @@ public:
             ssize_t got = pread(fd, host.data() + done, host.size() - done, info.offset + done);
             if (got <= 0) throw std::runtime_error("pread full tensor " + name);
             done += got;
+        }
+        if (info.dtype == "BF16>F16") {  // stored as BF16, used as F16; rounds to nearest even
+            for (size_t i = 0; i + 1 < host.size(); i += 2) {
+                uint16_t bits;
+                std::memcpy(&bits, &host[i], 2);
+                const uint32_t wide = uint32_t(bits) << 16;
+                float value;
+                std::memcpy(&value, &wide, 4);
+                const _Float16 half = static_cast<_Float16>(value);
+                std::memcpy(&host[i], &half, 2);
+            }
         }
         return host;
     }

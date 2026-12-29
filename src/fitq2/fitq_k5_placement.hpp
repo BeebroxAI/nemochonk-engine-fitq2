@@ -231,7 +231,8 @@ struct K5Data {
     int64_t vram_total_bytes[2] = {34208743424ll, 34208743424ll};
     int64_t nonweight_base_bytes[2] = {0, 0};
     int64_t ex_nonexp_live_bytes[2] = {0, 0};
-    float gu_unit = 0.14546477794647217f, gu_centre = 21.0f;
+    std::vector<int> expert_code_per_layer;  // CodeId, one per MoE layer; fq3p5 if the data file names none
+    const CodeSpec& expert_code(size_t lidx) const { return *code_spec_by_id(expert_code_per_layer.at(lidx)); }
 
     static K5Data from_json(const nlohmann::json& j) {
         K5Data d;
@@ -249,6 +250,20 @@ struct K5Data {
             std::array<uint64_t, 6> a{};
             for (int i = 0; i < 6; ++i) a[size_t(i)] = arr.at(size_t(i)).get<uint64_t>();
             d.expert_part_bytes_per_layer.push_back(a);
+        }
+        d.expert_code_per_layer.assign(d.moe_layers.size(), CODE_FQ3P5);
+        if (j.contains("expert_code_per_layer")) {
+            const auto names = j.at("expert_code_per_layer").get<std::vector<std::string>>();
+            if (names.size() != d.moe_layers.size()) throw std::runtime_error("expert_code_per_layer: one code per MoE layer expected");
+            for (size_t i = 0; i < names.size(); ++i) {
+                if (names[i] != "fq3p5" && names[i] != "fq3") throw std::runtime_error("expert_code_per_layer: no expert kernel for " + names[i]);
+                d.expert_code_per_layer[i] = code_spec_by_name(names[i])->code_id;
+            }
+        }
+        for (size_t i = 0; i < d.moe_layers.size(); ++i) {  // both products of an expert have M * 1536 weights
+            const uint64_t streams = uint64_t(d.m_list.at(i)) * 1536 / 256 * uint64_t(d.expert_code(i).W) * 4;
+            if (d.expert_part_bytes_per_layer.at(i)[0] != streams || d.expert_part_bytes_per_layer[i][3] != streams)
+                throw std::runtime_error("expert bytes of layer " + std::to_string(d.moe_layers[i]) + " do not match its code");
         }
         d.nonexp_items.clear();
         if (j.contains("router_device")) d.router_device = j.at("router_device").get<int>();
@@ -559,6 +574,7 @@ inline K5SetPlan build_set_plan(const K5Data& data, const std::vector<int>& S_ex
         int L = data.moe_layers[lidx];
         if (Sset.count(L)) continue;
         const auto& epb = data.expert_part_bytes_per_layer[lidx];
+        const CodeSpec& code = data.expert_code(lidx);
         int M = data.m_list[lidx];
         for (int d = 0; d < 3; ++d) {
             bool any_pair = false;
@@ -577,8 +593,8 @@ inline K5SetPlan build_set_plan(const K5Data& data, const std::vector<int>& S_ex
                     K5LinearSlot slot;
                     slot.is_expert = true; slot.is_gate_up = true; slot.layer_L = L; slot.lidx = int(lidx);
                     slot.e_or_attn = e; slot.dev = d; slot.slab_idx = sidx;
-                    slot.N = M; slot.K = 1536; slot.W = 28; slot.code_id = 0; slot.rot_in = 128; slot.rot_out = 128;
-                    slot.unit = data.gu_unit; slot.centre = data.gu_centre;
+                    slot.N = M; slot.K = 1536; slot.W = code.W; slot.code_id = code.code_id; slot.rot_in = 128; slot.rot_out = 128;
+                    slot.unit = f32_from_hex(code.unit_hex); slot.centre = code.centre;
                     slot.sib_off = gu_sib_off;
                     gu_ls = int(out.linears.size());
                     out.linears.push_back(slot);
@@ -597,8 +613,8 @@ inline K5SetPlan build_set_plan(const K5Data& data, const std::vector<int>& S_ex
                     K5LinearSlot slot;
                     slot.is_expert = true; slot.is_gate_up = false; slot.layer_L = L; slot.lidx = int(lidx);
                     slot.e_or_attn = e; slot.dev = d; slot.slab_idx = sidx;
-                    slot.N = 1536; slot.K = M; slot.W = 28; slot.code_id = 0; slot.rot_in = 128; slot.rot_out = 128;
-                    slot.unit = data.gu_unit; slot.centre = data.gu_centre;
+                    slot.N = 1536; slot.K = M; slot.W = code.W; slot.code_id = code.code_id; slot.rot_in = 128; slot.rot_out = 128;
+                    slot.unit = f32_from_hex(code.unit_hex); slot.centre = code.centre;
                     dn_ls = int(out.linears.size());
                     out.linears.push_back(slot);
                 }

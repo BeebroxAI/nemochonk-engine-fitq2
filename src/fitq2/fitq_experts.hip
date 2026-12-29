@@ -401,30 +401,49 @@ __device__ __forceinline__ int k4_dot4i8(uint32_t a, uint32_t b, int acc) {
     asm("v_dot4_i32_i8 %0, %1, %2, %0" : "+v"(acc) : "v"(a), "v"(b));
     return acc;
 }
-__device__ __forceinline__ uint32_t k4_step_words(uint32_t w0, uint32_t w1, uint32_t fword, int off, uint32_t k, uint32_t fsh) {
+// Experts come in three codes with four weights per step: fq3p5 has 24-bit states, 6 bits per step and 2 fine bits per weight,
+// fq3 has 32-bit states, 8 bits per step and 1 fine bit. fq2, for the drafter, has the states of fq3, a second product and no fine bits.
+template <int CID>
+struct ExpertCode {
+    static_assert(CID == CODE_FQ3P5 || CID == CODE_FQ3 || CID == CODE_FQ2);
+    static constexpr bool FQ2 = CID == CODE_FQ2, FQ3 = CID == CODE_FQ3 || FQ2;
+    static constexpr int W = FQ2 ? 16 : FQ3 ? 24 : 28, STATE_WORDS = FQ3 ? 16 : 12, STEP = FQ3 ? 8 : 6, STATE = FQ3 ? 32 : 24;
+    static constexpr int FINE_STEPS = FQ3 ? 8 : 4, FINE_BITS = FQ3 ? 1 : 2;  // steps per fine word, fine bits per weight
+    static constexpr uint32_t STATE_MASK = FQ3 ? 0xFFFFFFFFu : 0xFFFFFFu, FINE_MASK = FQ3 ? 0x01010101u : 0x03030303u;
+    static constexpr int FINE_SHIFT = FQ3 ? 3 : 2;  // log2 of the factor of the fine part
+};
+template <int CID>
+__device__ __forceinline__ uint32_t k4_step_words(uint32_t w0, uint32_t w1, uint32_t fword, int off, uint32_t k, uint32_t fsh, uint32_t second) {
+    using C = ExpertCode<CID>;
     uint64_t comb = (uint64_t(w0) << 32) | uint64_t(w1);
-    uint32_t st = uint32_t((comb >> (40 - off)) & 0xFFFFFFull);
+    uint32_t st = uint32_t(comb >> (64 - C::STATE - off)) & C::STATE_MASK;
     uint32_t a = st * k;
     uint32_t cw = (a & 0x0F0F0F0Fu) + ((a >> 4) & 0x0F0F0F0Fu);
-    uint32_t f = (fword >> fsh) & 0x03030303u;
-    return cw + (f << 2);
+    if constexpr (C::FQ2) return cw + ((st * second) & 0x0F0F0F0Fu);
+    uint32_t f = (fword >> fsh) & C::FINE_MASK;
+    return cw + (f << C::FINE_SHIFT);
 }
+template <int CID>
 struct K4FqLane {
+    using C = ExpertCode<CID>;
     int w0a, w1a, offa; uint32_t ka;
     int w0b, w1b, offb; uint32_t kb;
     uint32_t fsa, fsb;
     int f_idx;
+    uint32_t second_a, second_b;  // factors of fq2's second product
     __device__ __host__ static void prep(int t, int& w0, int& w1, int& off, uint32_t& k) {
-        int s0 = 6 * (t + 1) - 24;
-        if (s0 < 0) s0 += 384;
-        w0 = s0 >> 5; off = s0 & 31; w1 = (w0 + 1) % 12;
+        int s0 = C::STEP * (t + 1) - C::STATE;
+        if (s0 < 0) s0 += 64 * C::STEP;
+        w0 = s0 >> 5; off = s0 & 31; w1 = (w0 + 1) % C::STATE_WORDS;
         k = (t & 3) == 0 ? 0xA4B0A0D3u : (t & 3) == 1 ? 0x56A38BFBu : (t & 3) == 2 ? 0x67BC822Du : 0xED744423u;
     }
     __device__ __host__ void init(int lane) {
         int r = lane & 15, h = lane >> 4;
         prep(4 * r + 2 * h, w0a, w1a, offa, ka);
         prep(4 * r + 2 * h + 1, w0b, w1b, offb, kb);
-        fsa = 4 * h; fsb = 4 * h + 2; f_idx = r;
+        const int t = 4 * r + 2 * h;
+        fsa = C::FINE_BITS * (t % C::FINE_STEPS); fsb = fsa + C::FINE_BITS; f_idx = C::FQ2 ? 0 : C::STATE_WORDS + t / C::FINE_STEPS;  // fq2 has no fine words
+        second_a = h ? FITQ_K1[2] : FITQ_K1[0]; second_b = h ? FITQ_K1[3] : FITQ_K1[1];
     }
 };
 
@@ -455,6 +474,7 @@ __device__ __forceinline__ float k5_gemm_b_accum(float facc, float sxb, int s_in
     return facc;
 }
 
+template <int CID>
 __global__ __launch_bounds__(256) void k_exp_gemm_a8_fast(int which, const FitqDeviceExpertPair* __restrict__ table,
                                                          const int* __restrict__ expert_index_map,
                                                          const int* __restrict__ d_expert_ids,
@@ -473,9 +493,10 @@ __global__ __launch_bounds__(256) void k_exp_gemm_a8_fast(int which, const FitqD
     const FitqDeviceLinear& dl = which == 0 ? table[ti].gate_up : table[ti].down;
     const int N = dl.N, K = dl.K;
     if (nt * 16 >= N) return;
-    K4FqLane lc; lc.init(lane);
-    const size_t kt_stride = size_t(N >> 4) * 28ull;
-    const uint32_t* wbase = dl.streams + size_t(nt) * 28ull;
+    K4FqLane<CID> lc; lc.init(lane);
+    constexpr int W = ExpertCode<CID>::W;
+    const size_t kt_stride = size_t(N >> 4) * W;
+    const uint32_t* wbase = dl.streams + size_t(nt) * W;
     const size_t xrow = size_t(p) * size_t(x_stride);
     const size_t srow_off = size_t(p) * size_t(x_stride >> 7);
     const float* sx_row = sx + srow_off;
@@ -488,9 +509,9 @@ __global__ __launch_bounds__(256) void k_exp_gemm_a8_fast(int which, const FitqD
         const uint32_t* tp = wbase + size_t(b * 8) * kt_stride;
         #pragma unroll 2
         for (int kt = 0; kt < 8; ++kt, tp += kt_stride) {
-            uint32_t fw = tp[12 + lc.f_idx];
-            uint32_t q0 = k4_step_words(tp[lc.w0a], tp[lc.w1a], fw, lc.offa, lc.ka, lc.fsa);
-            uint32_t q1 = k4_step_words(tp[lc.w0b], tp[lc.w1b], fw, lc.offb, lc.kb, lc.fsb);
+            uint32_t fw = tp[lc.f_idx];
+            uint32_t q0 = k4_step_words<CID>(tp[lc.w0a], tp[lc.w1a], fw, lc.offa, lc.ka, lc.fsa, lc.second_a);
+            uint32_t q1 = k4_step_words<CID>(tp[lc.w0b], tp[lc.w1b], fw, lc.offb, lc.kb, lc.fsb, lc.second_b);
             const uint32_t* ax = reinterpret_cast<const uint32_t*>(q_row + (b << 7)) + size_t(kt * 4 + 2 * (lane >> 4));
             acc0 = k4_dot4i8(q0, ax[0], acc0);
             acc1 = k4_dot4i8(q1, ax[1], acc1);
@@ -516,7 +537,7 @@ __global__ __launch_bounds__(256) void k_exp_gemm_a8_fast(int which, const FitqD
 constexpr int DOWN_SPLIT_BLOCKS = 56;  // input blocks of 128 that k_exp_down_split has room for
 // Down product of k_exp_gemm_a8_fast with 128 output rows per group and 8 * S / TL waves. S > 1 splits the input blocks over S
 // waves per tile, TL > 1 gives a wave several tiles. Block sums are added in the original order, so the bits do not change.
-template <int S, int TL>
+template <int CID, int S, int TL>
 __global__ __launch_bounds__(256 * S / TL) void k_exp_down_split(const FitqDeviceExpertPair* __restrict__ table, const int* __restrict__ expert_index_map,
                                                                const int* __restrict__ d_expert_ids, const int8_t* __restrict__ xq, const float* __restrict__ sx,
                                                                const float* __restrict__ cb8, int x_stride, float* __restrict__ y_final, int yf_stride,
@@ -526,9 +547,10 @@ __global__ __launch_bounds__(256 * S / TL) void k_exp_down_split(const FitqDevic
     const FitqDeviceLinear& dl = table[expert_index_map ? expert_index_map[e] : e].down;
     const int N = dl.N, nb = dl.K >> 7, first = wave / S * TL, part = wave % S;
     if (int(blockIdx.x) * 128 >= N) return;
-    K4FqLane lc; lc.init(lane);
-    const size_t step = size_t(N >> 4) * 28ull;
-    const uint32_t* wbase = dl.streams + size_t(blockIdx.x * 8 + first) * 28ull;
+    K4FqLane<CID> lc; lc.init(lane);
+    constexpr int W = ExpertCode<CID>::W;
+    const size_t step = size_t(N >> 4) * W;
+    const uint32_t* wbase = dl.streams + size_t(blockIdx.x * 8 + first) * W;
     const float *sx_row = sx + size_t(p) * size_t(x_stride >> 7), *cb_row = cb8 + size_t(p) * size_t(x_stride >> 7);
     const uint32_t* q_row = reinterpret_cast<const uint32_t*>(xq + size_t(p) * size_t(x_stride)) + 2 * (lane >> 4);
     __shared__ float sh_h[128];
@@ -543,10 +565,10 @@ __global__ __launch_bounds__(256 * S / TL) void k_exp_down_split(const FitqDevic
             const uint32_t x0 = ax[0], x1 = ax[1];
             #pragma unroll
             for (int t = 0; t < TL; ++t) {
-                const uint32_t* w = tp + t * 28;
-                const uint32_t fw = w[12 + lc.f_idx];
-                a0[t] = k4_dot4i8(k4_step_words(w[lc.w0a], w[lc.w1a], fw, lc.offa, lc.ka, lc.fsa), x0, a0[t]);
-                a1[t] = k4_dot4i8(k4_step_words(w[lc.w0b], w[lc.w1b], fw, lc.offb, lc.kb, lc.fsb), x1, a1[t]);
+                const uint32_t* w = tp + t * W;
+                const uint32_t fw = w[lc.f_idx];
+                a0[t] = k4_dot4i8(k4_step_words<CID>(w[lc.w0a], w[lc.w1a], fw, lc.offa, lc.ka, lc.fsa, lc.second_a), x0, a0[t]);
+                a1[t] = k4_dot4i8(k4_step_words<CID>(w[lc.w0b], w[lc.w1b], fw, lc.offb, lc.kb, lc.fsb, lc.second_b), x1, a1[t]);
             }
         }
         #pragma unroll
@@ -870,7 +892,7 @@ __global__ __launch_bounds__(256) void k_grp_wmma_a8(const FitqDeviceExpertPair*
                                                     const int* __restrict__ d_p_orig,
                                                     int c0, const int8_t* __restrict__ q8, const float* __restrict__ sx,
                                                     const float* __restrict__ cb8, float* __restrict__ y_out) {
-    constexpr int W_WORDS = (CID == 0) ? 28 : (CID == 1) ? 40 : 48;
+    constexpr int W_WORDS = (CID == 0) ? 28 : (CID == 1) ? 40 : (CID == 2) ? 48 : 24;
     constexpr int STRIDE_Q = (WHICH == 0) ? EXP_LAT : EXP_MCAP;
     constexpr int SX_STRIDE = STRIDE_Q / 128;
     constexpr int LDS_WORDS = 64 * 36;
@@ -915,6 +937,7 @@ __global__ __launch_bounds__(256) void k_grp_wmma_a8(const FitqDeviceExpertPair*
         mb = 0u; fb = 0; shb = 0;
         if (CID == 0) { fa = WC + (t >> 2); sha = 2 * (t & 3); ma = 0x03030303u; }
         else if (CID == 2) { fa = WC + (t >> 1); sha = 4 * (t & 1); ma = 0x0F0F0F0Fu; }
+        else if (CID == 3) { fa = WC + (t >> 3); sha = t & 7; ma = 0x01010101u; }
         else {
             int g = t >> 3, s = t & 7;
             switch (s) {
@@ -960,11 +983,12 @@ __global__ __launch_bounds__(256) void k_grp_wmma_a8(const FitqDeviceExpertPair*
                                         : uint32_t(comb >> (32 - off));
             uint32_t A = state * k0m;
             uint32_t cw;
-            if (CID == 0) cw = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
+            if (CID == 0 || CID == 3) cw = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu);
             else if (CID == 1) { uint32_t B_ = state * k1m; cw = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B_ & 0x0F0F0F0Fu); }
             else { uint32_t B_ = state * k1m; cw = (A & 0x0F0F0F0Fu) + ((A >> 4) & 0x0F0F0F0Fu) + (B_ & 0x0F0F0F0Fu) + ((B_ >> 4) & 0x0F0F0F0Fu); }
-            uint32_t f = ((tw[fa] >> sha) & ma) | ((tw[fb] >> shb) & mb);
-            outq[u] = (CID == 0) ? (cw + 4u * f) : (CID == 1) ? (4u * cw + 7u * f) : (3u * cw + 4u * f);
+            uint32_t f = (tw[fa] >> sha) & ma;
+            if (CID != 3) f |= (tw[fb] >> shb) & mb;
+            outq[u] = (CID == 0) ? (cw + 4u * f) : (CID == 1) ? (4u * cw + 7u * f) : (CID == 2) ? (3u * cw + 4u * f) : (cw + 8u * f);
         }
     };
     auto st_lds8 = [&](uint32_t* shw, const uint32_t qv[8]) {
@@ -1028,16 +1052,17 @@ __global__ __launch_bounds__(256) void k_grp_wmma_a8(const FitqDeviceExpertPair*
         }
     }
 }
-// The same for Strix Halo and code 0 (24-bit states, 6 bits per step, 12 state words), without shared memory: a wave
+// The same for Strix Halo and the two expert codes, without shared memory: a wave
 // unpacks the two weight tiles it multiplies, the lower lanes half of each tile and the upper lanes the other half.
 // Same order of additions as k_grp_wmma_a8. On the R9700 the wide operands do not exist, so the kernel stays empty there.
-template <int WHICH>
+template <int CID, int WHICH>
 __global__ __launch_bounds__(256) void k_grp_pair_a8(const FitqDeviceExpertPair* __restrict__ table, const int* __restrict__ expert_index_map,
                                                     const int* __restrict__ d_eid_tile, const int* __restrict__ d_cpad,
                                                     const int* __restrict__ d_p_orig, int c0, const int8_t* __restrict__ q8,
                                                     const float* __restrict__ sx, const float* __restrict__ cb8, float* __restrict__ y_out) {
 #if !K5_WMMA_GFX12
-    constexpr int W = 28, STRIDE_Q = WHICH == 0 ? EXP_LAT : EXP_MCAP, SX_STRIDE = STRIDE_Q / 128;
+    using C = ExpertCode<CID>;
+    constexpr int W = C::W, STRIDE_Q = WHICH == 0 ? EXP_LAT : EXP_MCAP, SX_STRIDE = STRIDE_Q / 128;
     const int r0 = blockIdx.y * GRP_PT, gpos = c0 + r0;
     if (gpos >= d_cpad[0]) return;
     const int e = d_eid_tile[gpos / GRP_PT];
@@ -1049,8 +1074,10 @@ __global__ __launch_bounds__(256) void k_grp_pair_a8(const FitqDeviceExpertPair*
     const int nt_n = dl.N >> 4, nb = dl.K >> 7, nt = (blockIdx.x * 8 + wave) * 2;  // N is a multiple of 128, so nt + 1 exists
     if (nt >= nt_n) return;
     // A lane needs the neighbouring steps t and t + 1. Both states lie in one 64-bit window, both fine parts in one word.
-    const int t = row * 4 + (upper ? 2 : 0), start = ((t + 1) * 6 - 24 + 384) % 384;
-    const int j0 = start >> 5, j1 = j0 == 11 ? 0 : j0 + 1, off = start & 31, fine_at = 12 + (t >> 2), shift = 2 * (t & 3);
+    // t is even, so off is at most 24 with fq3 and the second state still ends inside the window.
+    const int t = row * 4 + (upper ? 2 : 0), start = ((t + 1) * C::STEP - C::STATE + 64 * C::STEP) % (64 * C::STEP);
+    const int j0 = start >> 5, j1 = j0 == C::STATE_WORDS - 1 ? 0 : j0 + 1, off = start & 31;
+    const int fine_at = C::STATE_WORDS + t / C::FINE_STEPS, shift = C::FINE_BITS * (t % C::FINE_STEPS);
     const uint32_t k0 = FITQ_K0[t & 3], k1 = FITQ_K0[(t & 3) + 1];
     const uint32_t in0 = uint32_t(r0 + row) * STRIDE_Q, sx0 = uint32_t(r0 + wmma_c_off5(lane, lane & 7)) * SX_STRIDE;
     const bool second = d_p_orig[gpos + 16] >= 0;  // the upper 16 rows hold products
@@ -1068,9 +1095,10 @@ __global__ __launch_bounds__(256) void k_grp_pair_a8(const FitqDeviceExpertPair*
                 const auto* q = tw + n * W;
                 const uint64_t window = (uint64_t(q[j0]) << 32) | q[j1];
                 const uint32_t fine = q[fine_at] >> shift, m = 0x0F0F0F0Fu;
-                const uint32_t a0 = (uint32_t(window >> (40 - off)) & 0xFFFFFFu) * k0, a1 = (uint32_t(window >> (34 - off)) & 0xFFFFFFu) * k1;
-                const uint32_t w0 = (a0 & m) + ((a0 >> 4) & m) + 4u * (fine & 0x03030303u);
-                const uint32_t w1 = (a1 & m) + ((a1 >> 4) & m) + 4u * ((fine >> 2) & 0x03030303u);
+                const uint32_t a0 = (uint32_t(window >> (64 - C::STATE - off)) & C::STATE_MASK) * k0;
+                const uint32_t a1 = (uint32_t(window >> (64 - C::STATE - C::STEP - off)) & C::STATE_MASK) * k1;
+                const uint32_t w0 = (a0 & m) + ((a0 >> 4) & m) + ((fine & C::FINE_MASK) << C::FINE_SHIFT);
+                const uint32_t w1 = (a1 & m) + ((a1 >> 4) & m) + (((fine >> C::FINE_BITS) & C::FINE_MASK) << C::FINE_SHIFT);
                 const uint32_t o0 = __builtin_amdgcn_permlanex16(w0, w0, 0x76543210u, 0xFEDCBA98u, false, false);
                 const uint32_t o1 = __builtin_amdgcn_permlanex16(w1, w1, 0x76543210u, 0xFEDCBA98u, false, false);
                 au[n][0] = upper ? o0 : w0; au[n][1] = upper ? o1 : w1; au[n][2] = upper ? w0 : o0; au[n][3] = upper ? w1 : o1;
@@ -1381,7 +1409,8 @@ __global__ __launch_bounds__(256) void k_grp_mid_reg_exact(const float* __restri
     }
 }
 
-static int launch_expert_grouped_a8(const FitqExpertBatch* batch, hipStream_t stream, int slot,
+template <int CID>
+static int launch_expert_grouped_a8_code(const FitqExpertBatch* batch, hipStream_t stream, int slot,
                                     const uint16_t* x_bf16 = nullptr, const int* d_tok_map = nullptr,
                                     uint16_t* y_bf16_out = nullptr, const int* d_slot_map = nullptr) {
     const int P = batch->T * batch->topk;
@@ -1432,18 +1461,18 @@ static int launch_expert_grouped_a8(const FitqExpertBatch* batch, hipStream_t st
                                                 ws.q8_gu, ws.sx_gu, ws.cb8_gu, x_bf16, d_tok_map);
         if (stage_prof) hipEventRecord(ev[1], stream);
         dim3 gg0((unsigned)gu_gx, (unsigned)(clen / GRP_PT));
-        if (pair_tiles) k_grp_pair_a8<0><<<dim3(unsigned((m_hint + 255) / 256), gg0.y), 256, 0, stream>>>(batch->expert_table, batch->expert_index_map, ws.d_eid_tile,
+        if (pair_tiles) k_grp_pair_a8<CID, 0><<<dim3(unsigned((m_hint + 255) / 256), gg0.y), 256, 0, stream>>>(batch->expert_table, batch->expert_index_map, ws.d_eid_tile,
                                                     ws.d_cpad, ws.d_p_orig, c0, ws.q8_gu, ws.sx_gu, ws.cb8_gu, ws.ygu);
-        else k_grp_wmma_a8<0, 0><<<gg0, 256, 0, stream>>>(batch->expert_table, batch->expert_index_map, ws.d_eid_tile, ws.d_cpad,
+        else k_grp_wmma_a8<CID, 0><<<gg0, 256, 0, stream>>>(batch->expert_table, batch->expert_index_map, ws.d_eid_tile, ws.d_cpad,
                                                     ws.d_p_orig, c0, ws.q8_gu, ws.sx_gu, ws.cb8_gu, ws.ygu);
         if (stage_prof) hipEventRecord(ev[2], stream);
         k_grp_mid_reg_exact<<<dim3(unsigned((m_hint + 127) / 128), unsigned((clen + 7) / 8)), 256, 0, stream>>>(ws.ygu, c0, batch->expert_table,
                                               batch->expert_index_map, ws.d_eid_tile, ws.d_cpad, ws.d_p_orig, ws.q8_dn, ws.sx_dn, ws.cb8_dn);
         if (stage_prof) hipEventRecord(ev[3], stream);
         dim3 gg1((unsigned)(EXP_LAT / 64), (unsigned)(clen / GRP_PT));
-        if (pair_tiles) k_grp_pair_a8<1><<<dim3(unsigned((EXP_LAT + 255) / 256), gg1.y), 256, 0, stream>>>(batch->expert_table, batch->expert_index_map, ws.d_eid_tile,
+        if (pair_tiles) k_grp_pair_a8<CID, 1><<<dim3(unsigned((EXP_LAT + 255) / 256), gg1.y), 256, 0, stream>>>(batch->expert_table, batch->expert_index_map, ws.d_eid_tile,
                                                     ws.d_cpad, ws.d_p_orig, c0, ws.q8_dn, ws.sx_dn, ws.cb8_dn, ws.ydn);
-        else k_grp_wmma_a8<0, 1><<<gg1, 256, 0, stream>>>(batch->expert_table, batch->expert_index_map, ws.d_eid_tile, ws.d_cpad,
+        else k_grp_wmma_a8<CID, 1><<<gg1, 256, 0, stream>>>(batch->expert_table, batch->expert_index_map, ws.d_eid_tile, ws.d_cpad,
                                                     ws.d_p_orig, c0, ws.q8_dn, ws.sx_dn, ws.cb8_dn, ws.ydn);
         if (stage_prof) hipEventRecord(ev[4], stream);
         dim3 gd_out(unsigned(EXP_LAT / 128), unsigned((clen + 7) / 8));
@@ -1471,10 +1500,20 @@ static int launch_expert_grouped_a8(const FitqExpertBatch* batch, hipStream_t st
     return 0;
 }
 
+static int launch_expert_grouped_a8(const FitqExpertBatch* batch, hipStream_t stream, int slot,
+                                    const uint16_t* x_bf16 = nullptr, const int* d_tok_map = nullptr,
+                                    uint16_t* y_bf16_out = nullptr, const int* d_slot_map = nullptr) {
+    if (batch->code_id == CODE_FQ3P5) return launch_expert_grouped_a8_code<CODE_FQ3P5>(batch, stream, slot, x_bf16, d_tok_map, y_bf16_out, d_slot_map);
+    if (batch->code_id == CODE_FQ3) return launch_expert_grouped_a8_code<CODE_FQ3>(batch, stream, slot, x_bf16, d_tok_map, y_bf16_out, d_slot_map);
+    return -23;
+}
+
 // Executes one token sub-batch [t0, t0 + dt) of the caller batch reusing g_ws fixed-size workspace.
-static int launch_expert_token_chunk(const FitqExpertBatch* batch, int t0, int dt, int use_a8, hipStream_t stream, int slot,
+template <int CID>
+static int launch_expert_token_chunk_code(const FitqExpertBatch* batch, int t0, int dt, int use_a8, hipStream_t stream, int slot,
                                      const uint16_t* x_bf16 = nullptr, const int* d_tok_map = nullptr,
                                      uint16_t* y_bf16_out = nullptr, const int* d_slot_map = nullptr) {
+    if (!use_a8 && CID != CODE_FQ3P5) return -23;  // the float path decodes fq3p5 only
     auto& g_ws = g_exp_ws_arr[size_t(cur_ws_dev_idx())][slot];
     const int topk = batch->topk;
     const int P = dt * topk;
@@ -1495,7 +1534,7 @@ static int launch_expert_token_chunk(const FitqExpertBatch* batch, int t0, int d
     if (hipGetLastError() != hipSuccess) return -10;
 
     dim3 gg(unsigned(m_hint ? (m_hint / 64) : (EXP_MCAP / 64)), unsigned(P));
-    if (use_a8) k_exp_gemm_a8_fast<<<gg, 128, 0, stream>>>(0, sub.expert_table, sub.expert_index_map, sub.d_expert_ids, g_ws.q8_gu, g_ws.sx_gu, g_ws.cb8_gu, g_ws.ygu, EXP_LAT, EXP_MCAP, nullptr, EXP_LAT);
+    if (use_a8) k_exp_gemm_a8_fast<CID><<<gg, 128, 0, stream>>>(0, sub.expert_table, sub.expert_index_map, sub.d_expert_ids, g_ws.q8_gu, g_ws.sx_gu, g_ws.cb8_gu, g_ws.ygu, EXP_LAT, EXP_MCAP, nullptr, EXP_LAT);
     else k_exp_gemm_pre<<<dim3(unsigned(EXP_MCAP / 16), unsigned(P)), 256, 0, stream>>>(0, sub.expert_table, sub.expert_index_map, sub.d_expert_ids, g_ws.xrot_gu, g_ws.q8_gu, g_ws.sx_gu, g_ws.cb8_gu, g_ws.ygu, EXP_LAT, EXP_MCAP, 0);
     if (hipGetLastError() != hipSuccess) return -11;
 
@@ -1521,10 +1560,10 @@ static int launch_expert_token_chunk(const FitqExpertBatch* batch, int t0, int d
         // Strix Halo has 40 units with room for 1,280 waves. Tiny launches leave most of them empty, so their waves take fewer
         // blocks each; at 14-20 and 27-33 products the last groups would wait for a free unit, so their waves take four tiles.
         const bool halo = on_gfx11() && m_hint && m_hint <= DOWN_SPLIT_BLOCKS * 128, fewer = (P >= 14 && P <= 20) || (P >= 27 && P <= 33);
-        if (halo && P <= 3) k_exp_down_split<4, 1><<<gd, 1024, 0, stream>>>(sub.expert_table, sub.expert_index_map, sub.d_expert_ids, g_ws.q8_dn, g_ws.sx_dn, g_ws.cb8_dn, EXP_MCAP, sub.y_latent_out, EXP_LAT, y_bf16_out, sub_slot_map);
-        else if (halo && P <= 6) k_exp_down_split<2, 1><<<gd, 512, 0, stream>>>(sub.expert_table, sub.expert_index_map, sub.d_expert_ids, g_ws.q8_dn, g_ws.sx_dn, g_ws.cb8_dn, EXP_MCAP, sub.y_latent_out, EXP_LAT, y_bf16_out, sub_slot_map);
-        else if (halo && fewer) k_exp_down_split<1, 4><<<gd, 64, 0, stream>>>(sub.expert_table, sub.expert_index_map, sub.d_expert_ids, g_ws.q8_dn, g_ws.sx_dn, g_ws.cb8_dn, EXP_MCAP, sub.y_latent_out, EXP_LAT, y_bf16_out, sub_slot_map);
-        else k_exp_gemm_a8_fast<<<gd, 256, 0, stream>>>(1, sub.expert_table, sub.expert_index_map, sub.d_expert_ids, g_ws.q8_dn, g_ws.sx_dn, g_ws.cb8_dn, g_ws.ydn_pre, EXP_MCAP, EXP_LAT, sub.y_latent_out, EXP_LAT, y_bf16_out, sub_slot_map);
+        if (halo && P <= 3) k_exp_down_split<CID, 4, 1><<<gd, 1024, 0, stream>>>(sub.expert_table, sub.expert_index_map, sub.d_expert_ids, g_ws.q8_dn, g_ws.sx_dn, g_ws.cb8_dn, EXP_MCAP, sub.y_latent_out, EXP_LAT, y_bf16_out, sub_slot_map);
+        else if (halo && P <= 6) k_exp_down_split<CID, 2, 1><<<gd, 512, 0, stream>>>(sub.expert_table, sub.expert_index_map, sub.d_expert_ids, g_ws.q8_dn, g_ws.sx_dn, g_ws.cb8_dn, EXP_MCAP, sub.y_latent_out, EXP_LAT, y_bf16_out, sub_slot_map);
+        else if (halo && fewer) k_exp_down_split<CID, 1, 4><<<gd, 64, 0, stream>>>(sub.expert_table, sub.expert_index_map, sub.d_expert_ids, g_ws.q8_dn, g_ws.sx_dn, g_ws.cb8_dn, EXP_MCAP, sub.y_latent_out, EXP_LAT, y_bf16_out, sub_slot_map);
+        else k_exp_gemm_a8_fast<CID><<<gd, 256, 0, stream>>>(1, sub.expert_table, sub.expert_index_map, sub.d_expert_ids, g_ws.q8_dn, g_ws.sx_dn, g_ws.cb8_dn, g_ws.ydn_pre, EXP_MCAP, EXP_LAT, sub.y_latent_out, EXP_LAT, y_bf16_out, sub_slot_map);
     } else {
         dim3 gd(unsigned(EXP_LAT / 64), unsigned(P));
         k_exp_gemm_pre<<<dim3(unsigned(EXP_LAT / 16), unsigned(P)), 256, 0, stream>>>(1, sub.expert_table, sub.expert_index_map, sub.d_expert_ids, g_ws.xrot_dn, g_ws.q8_dn, g_ws.sx_dn, g_ws.cb8_dn, g_ws.ydn_pre, EXP_MCAP, EXP_LAT, 0);
@@ -1538,6 +1577,15 @@ static int launch_expert_token_chunk(const FitqExpertBatch* batch, int t0, int d
         if (hipGetLastError() != hipSuccess) return -16;
     }
     return 0;
+}
+
+static int launch_expert_token_chunk(const FitqExpertBatch* batch, int t0, int dt, int use_a8, hipStream_t stream, int slot,
+                                     const uint16_t* x_bf16 = nullptr, const int* d_tok_map = nullptr,
+                                     uint16_t* y_bf16_out = nullptr, const int* d_slot_map = nullptr) {
+    if (batch->code_id == CODE_FQ3P5) return launch_expert_token_chunk_code<CODE_FQ3P5>(batch, t0, dt, use_a8, stream, slot, x_bf16, d_tok_map, y_bf16_out, d_slot_map);
+    if (batch->code_id == CODE_FQ3) return launch_expert_token_chunk_code<CODE_FQ3>(batch, t0, dt, use_a8, stream, slot, x_bf16, d_tok_map, y_bf16_out, d_slot_map);
+    if (batch->code_id == CODE_FQ2) return launch_expert_token_chunk_code<CODE_FQ2>(batch, t0, dt, use_a8, stream, slot, x_bf16, d_tok_map, y_bf16_out, d_slot_map);
+    return -23;
 }
 
 extern "C" int fitq_experts_will_use_grouped(int nprod, int use_a8) {

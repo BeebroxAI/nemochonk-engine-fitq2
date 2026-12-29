@@ -2,55 +2,56 @@
 
 This is [nemochonk-engine](https://github.com/BeebroxAI/nemochonk-engine) P45 with support for FITQ2 weights.
 
-> **Experimental.** The full model runs with FITQ2 on the machine described below. It is faster than EXL3 there with
-> long prompts, one chat and two chats. The lead is about 9% with one chat and 16% with two, but EXL3 was measured without the newest change, see below. Prompts of up to about 1,024 tokens take about as long as with EXL3. Use this fork to try the FITQ2 weights or to work on the kernels.
+> **Experimental.** Built for and tested on one machine, described below. All 36 expert layers of the main model now run in FITQ2, and
+> [one folder on Hugging Face](https://huggingface.co/BeebroxAI/NemoChonk-Flash-422B-A24B-Preview-FITQ2-R9700) holds every model file. Only the drafter's experts are still EXL3.
+
+![Measured speed: one chat 67.3 tokens per second against 62.6 with EXL3, two chats 93.5 against 82.1, an 18K document read at 1,045 against 913, a 32K filler prompt at 1,167 against 1,141](assets/nemochonk-fitq2-results.png)
 
 Tokens per second on that machine, 27 to 29 December 2026:
 
 | | EXL3 | FITQ2 |
 |---|---:|---:|
-| Prompt of about 128 tokens | 264 | 274 |
-| Prompt of about 1,024 tokens | 766 | 778 |
-| Prompt of about 4,096 tokens | 979 | 1,037 |
-| Prompt of about 8,192 tokens | 914 | 1,115 |
-| Document of 17,770 tokens, repeated until the GPUs are warm | 913 | 1,039 |
-| Prompt of 32,768 filler words, repeated until the GPUs are warm | 1,141 | 1,185 |
-| One chat | 62.6 | 68.3 |
-| Two chats together | 82.1 | 95.6 |
+| Document of about 17,770 tokens, repeated until the GPUs are warm | 913 | 1,045 |
+| About 32,790 tokens of filler words, repeated until the GPUs are warm | 1,141 | 1,167 |
+| One chat | 62.6 | 67.3 |
+| Two chats together | 82.1 | 93.5 |
 
-The first four rows are medians of three prompts, measured with an earlier version. FITQ2 used `PREFILL_LANES=3`; EXL3 is shown with its better
-setting of two or three chunks per row. Single runs differ by up to 40%, and EXL3 got slower from run to run, so these rows are only a rough comparison.
-The two warm prompt rows are means of three runs with
-this version. Both engines used `PREFILL_LANES=3` there; EXL3 ran with 786,432 positions instead of 1,048,576, because the third chunk does not fit safely
-otherwise. With its default of two chunks EXL3 reached 852 and 1,113. The chat rows are means over 16 chats of 192
-tokens, one at a time and in 8 pairs, two rounds each. EXL3 and FITQ2 ran one after the other, not alternating. EXL3 ran in the version before this one
-with all 512 experts of the drafter and 851,968 positions, FITQ2 in this version with 786,432. This version computes one attention matrix of 16 blocks on the second R9700 during chats, for FITQ2 only. Each chat row shows EXL3 with its better setting: up to two drafts with one chat, one draft with two chats. Its other results were 60.9 with one chat and one draft, and
-75.8 with two chats and two drafts. FITQ2 used up to two drafts in both rows.
+The prompt rows are means of three runs. Both engines used `PREFILL_LANES=3` and 786,432 positions. The chat rows are means over 16 chats of 192 tokens, one at a
+time and in 8 pairs, two rounds each. EXL3 ran in slightly older builds, with all 512 experts of the drafter and its better setting per row: up to two drafts with one
+chat, one draft with two. The engines were measured in separate sessions, so differences of a few percent are not reliable.
 
-Accuracy has only been compared with both the original model and EXL3 on one prompt. The mean KL divergence is 0.0074, against 0.0149 for EXL3, but the most likely
-token agrees on 98.2% of positions, against 99.3% for EXL3. One prompt is too little to call either more accurate.
+The version before this one kept 12 expert layers in EXL3. It reached 68.3 tokens per second with one chat and 95.6 with two, but needed two sets of model files.
+
+Compared with Mistral's original weights on 32 texts (26,048 positions), the mean KL divergence is 0.0283 and the most likely token agrees on 96.38% of positions.
+The version before gave 0.0281 and 96.30%; the difference is within the measurement error. HumanEval was not run with FITQ2.
 
 ## FITQ2
 
-It runs as a hybrid: 24 of the 36 expert layers and 413 other matrices come from the 3.5-bit FITQ2 files, the other 12 expert layers stay in 3.0-bit EXL3.
-That is what fits into the memory of these three GPUs with 786,432 positions and all 512 experts of the drafter. **Both sets of model files are needed.**
-
-The FITQ2 files are [Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw)
-at revision `382e7a98a2a53b4e49c1c2e84782aa638bafaaef`, 183 GB. The EXL3 files are described [below](#model-files).
-
-Build as described [below](#build), then set four variables before starting the server:
+The model files are [BeebroxAI/NemoChonk-Flash-422B-A24B-Preview-FITQ2-R9700](https://huggingface.co/BeebroxAI/NemoChonk-Flash-422B-A24B-Preview-FITQ2-R9700), 178 GB.
+They are based on the [3.5-bit FITQ2 quantization by Mia's AI Lab](https://huggingface.co/Mia-AiLab/NemoChonk-Flash-422B-A24B-Preview-FITQ2-3.5bpw). We converted the experts of
+12 layers again from Mistral's official weights, at 3 bits, so that the model fits into the memory of these three GPUs with 786,432 positions.
 
 ```bash
+hf download BeebroxAI/NemoChonk-Flash-422B-A24B-Preview-FITQ2-R9700 --local-dir ~/models/nemochonk-fitq2-r9700
+```
+
+[Build](#build) `libnemochonk.so`, then start the server from the project folder. It needs Python 3.12 or newer with `jinja2` and `tokenizers`.
+
+```bash
+export NEMO_MODEL_DIR=~/models/nemochonk-fitq2-r9700
+export K5_FITQ_CKPT=$NEMO_MODEL_DIR
+export NEMO_MANIFEST=$PWD/full/fitq2.manifest
 export K5_PLAN_JSON=$PWD/full/fitq2-plan.json
 export K5_PREPARED_JSON=$PWD/full/fitq2-data.json
-export K5_FITQ_CKPT=~/models/nemochonk-fitq2
 export PREFILL_LANES=3
+python3 scripts/native_server.py --host 127.0.0.1 --port 8736
 ```
 
 `PREFILL_LANES=3` works on three chunks of a prompt at once instead of two. The plan leaves room for the third on the first R9700.
 
+![18,432 experts: 13,067 on Strix Halo, 3,843 on the second R9700, 1,522 on the first. Average output error of the 12 converted layers: 1.57% against 2.14% with EXL3](assets/nemochonk-fitq2-recipe.png)
+
 The plan places the experts for chats and documents alike. Moving FITQ2 experts between the cards and Strix Halo left the output bit-identical in tests.
-Moving EXL3 experts changes it slightly, because the F16 matrix instruction rounds differently on the two GPU types.
 
 Each chat drafts a second token when the drafter is sure enough. Drafts are always checked: 16 greedy test chats gave the same text with one and
 two drafts, alone and in pairs. Four settings control it:
@@ -65,18 +66,18 @@ two drafts, alone and in pairs. Four settings control it:
 The drafter's large matrices are packed to 8 bits when the engine starts, and two chats draft together, so that these matrices and the output matrix are
 read once for both. In 48 chats 8 bits changed the share of right first drafts from 71.1% to 70.8%.
 
-All 512 experts of the drafter are loaded instead of 256. That needs memory on the first R9700, and so do the experts that made room on the second one for the 16 copied attention matrices (`keys_on_card1` in the plan). The context is therefore 786,432 positions instead of 1,048,576.
-In 16 chats, right drafts rose from 1,505 of 2,222 to 1,584 of 2,203. For the longer context, build a manifest with `--draft-experts 256` and set
-`NEMO_MAX_SEQ=1048576`.
+All 512 experts of the drafter are loaded, and in chats the second R9700 computes one attention matrix of 16 blocks (`keys_on_card1` in the plan). Both need memory on the
+R9700s, so the context is 786,432 positions instead of 1,048,576.
 
-Without `K5_PLAN_JSON` the engine uses only the EXL3 files, like the original.
+Without these variables the engine uses the EXL3 files, like the original.
 
 | Path | Contents |
 |---|---|
 | `src/fitq2/` | loader, Hadamard rotation, matrix and expert kernels, placement and routing |
 | `src/full_model.hip` | the engine with the FITQ2 path added |
 | `src/mtp_shared.hip` | the 8-bit drafter that serves both chats at once |
-| `full/fitq2-plan.json` | which layers stay in EXL3 and which GPU holds each expert |
+| `full/fitq2.manifest` | which file of the model folder holds each tensor that is not FITQ2 |
+| `full/fitq2-plan.json` | which GPU holds each expert |
 | `full/fitq2-data.json` | sizes and offsets of the FITQ2 tensors for that plan |
 
 `build/fitq2_prompt_bench` compares the matrix kernels with a slow reference on random weights and prints their times. The other FITQ2 tests need

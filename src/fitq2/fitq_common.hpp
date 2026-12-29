@@ -11,11 +11,11 @@
 
 namespace fitq {
 
-enum CodeId : int { CODE_FQ3P5 = 0, CODE_FQ5 = 1, CODE_FQ6 = 2 };
+enum CodeId : int { CODE_FQ3P5 = 0, CODE_FQ5 = 1, CODE_FQ6 = 2, CODE_FQ3 = 3, CODE_FQ2 = 4 };
 
 struct CodeSpec {
     const char* name;
-    int code_id;      // 0=fq3p5, 1=fq5, 2=fq6
+    int code_id;      // CodeId
     int W;            // uint32 words per 16x16 tile (one ring of 256 values, ns=64 steps, V=4)
     int V;            // 4 values per ring step
     int L;            // coarse state bits (24 for fq3p5, 32 for fq5/fq6)
@@ -30,12 +30,14 @@ struct CodeSpec {
 };
 
 inline const CodeSpec* all_code_specs(int& count) {
-    static const CodeSpec s[3] = {
+    static const CodeSpec s[5] = {
         {"fq3p5", CODE_FQ3P5, 28, 4, 24,  6, 2, 1, 4, "Q2",  21.0f, 0x3E14F4B8u,  5376},
         {"fq5",   CODE_FQ5,   40, 4, 32,  8, 3, 4, 7, "Q3", 114.5f, 0x3D073D59u, 29312},
         {"fq6",   CODE_FQ6,   48, 4, 32,  8, 4, 3, 4, "Q4", 120.0f, 0x3D116618u, 30720},
+        {"fq3",   CODE_FQ3,   24, 4, 32,  8, 1, 1, 8, "Q2",  19.0f, 0x3E18A01Cu,  4864},
+        {"fq2",   CODE_FQ2,   16, 4, 32,  8, 0, 1, 0, "Q3",  22.5f, 0x3E004030u,  5760},
     };
-    count = 3;
+    count = 5;
     return s;
 }
 inline float f32_from_hex(uint32_t h) { float f; std::memcpy(&f, &h, 4); return f; }
@@ -192,6 +194,7 @@ struct FitqExpertBatch {
     int T, topk;                               // topk <= 16, T in {1,2,4,8,16}
     int m_l_hint = 0;                          // optional gate_up.N == down.K multiple-of-128 hint (0 = safe max grids)
     const int* h_expert_ids = nullptr;         // optional host copy of d_expert_ids: the grouped path then never waits for the GPU
+    int code_id = CODE_FQ3P5;                  // of all experts in the table: CODE_FQ3P5, CODE_FQ3 or CODE_FQ2 (small batches only)
 };
 // Executes for each product p: x_rot = input_hadamard(x_latent[tok], gate_up.s_in_pm1, K=1536);
 // h = gate_up(x_rot) in rotated intermediate basis -> output_unrotate via gate_up s_out/rot_out? NOTE for expert feed-forward:
