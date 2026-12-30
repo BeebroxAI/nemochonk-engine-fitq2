@@ -1,0 +1,1014 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title></title>
+  <style>
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #11182f; }
+    body { overscroll-behavior: none; }
+    canvas { display: block; width: 100%; height: 100%; touch-action: none; }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { Reflector } from 'three/addons/objects/Reflector.js';
+import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
+
+// All geometry, textures, light and motion below are made here, at runtime.
+const TAU = Math.PI * 2;
+const V3 = THREE.Vector3;
+let seed = 0x51f15e;
+function rnd() {
+  seed = (seed * 1664525 + 1013904223) >>> 0;
+  return seed / 4294967296;
+}
+function range(a, b) { return a + (b - a) * rnd(); }
+function choose(a) { return a[Math.floor(rnd() * a.length)]; }
+function color(hex) { return new THREE.Color(hex); }
+
+const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = .74;
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+document.body.appendChild(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.FogExp2(0x5c6b86, 0.0085);
+const camera = new THREE.PerspectiveCamera(45, window.innerWidth / window.innerHeight, 0.1, 260);
+camera.position.set(30, 16, 43);
+
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(0, 8, 0);
+controls.enableDamping = true;
+controls.dampingFactor = 0.035;
+controls.enablePan = false;
+controls.minDistance = 19;
+controls.maxDistance = 58;
+controls.minPolarAngle = 0.28;
+controls.maxPolarAngle = 1.47;
+controls.autoRotate = true;
+controls.autoRotateSpeed = 0.16;
+controls.update();
+let orbitTimer;
+controls.addEventListener('start', () => {
+  controls.autoRotate = false;
+  clearTimeout(orbitTimer);
+});
+controls.addEventListener('end', () => {
+  clearTimeout(orbitTimer);
+  orbitTimer = setTimeout(() => { controls.autoRotate = true; }, 4500);
+});
+
+const pmrem = new THREE.PMREMGenerator(renderer);
+const room = new RoomEnvironment();
+scene.environment = pmrem.fromScene(room, 0.04).texture;
+room.dispose();
+pmrem.dispose();
+
+// A procedural, softly graded dusk dome.
+const sky = new THREE.Mesh(
+  new THREE.SphereGeometry(190, 48, 24),
+  new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    depthWrite: false,
+    fog: false,
+    uniforms: {
+      zenith: { value: color(0x10162e) },
+      middle: { value: color(0x3c4667) },
+      horizon: { value: color(0xe5a17f) },
+      lower: { value: color(0x77849b) }
+    },
+    vertexShader: `
+      varying vec3 vWorld;
+      void main() {
+        vec4 w = modelMatrix * vec4(position, 1.0);
+        vWorld = w.xyz;
+        gl_Position = projectionMatrix * viewMatrix * w;
+      }
+    `,
+    fragmentShader: `
+      varying vec3 vWorld;
+      uniform vec3 zenith;
+      uniform vec3 middle;
+      uniform vec3 horizon;
+      uniform vec3 lower;
+      void main() {
+        float h = normalize(vWorld).y;
+        vec3 c = mix(lower, horizon, smoothstep(-0.35, 0.02, h));
+        c = mix(c, middle, smoothstep(0.0, 0.34, h));
+        c = mix(c, zenith, smoothstep(0.25, 0.88, h));
+        float apricot = exp(-pow((h - 0.015) * 8.0, 2.0));
+        c += vec3(0.12, 0.045, 0.018) * apricot;
+        gl_FragColor = vec4(c, 1.0);
+      }
+    `
+  })
+);
+sky.renderOrder = -20;
+scene.add(sky);
+
+// Stars are points, not a texture or an image asset.
+const starPositions = [];
+const starColors = [];
+for (let i = 0; i < 850; i++) {
+  const a = rnd() * TAU;
+  const y = range(0.04, 0.98);
+  const r = Math.sqrt(1 - y * y);
+  starPositions.push(Math.cos(a) * r * 145, y * 145, Math.sin(a) * r * 145);
+  const c = color(choose([0xb9c9ef, 0xe4e5dc, 0x9fb5df, 0xf4d7bd]));
+  starColors.push(c.r, c.g, c.b);
+}
+const starGeo = new THREE.BufferGeometry();
+starGeo.setAttribute('position', new THREE.Float32BufferAttribute(starPositions, 3));
+starGeo.setAttribute('color', new THREE.Float32BufferAttribute(starColors, 3));
+const starMat = new THREE.PointsMaterial({
+  size: 0.34, vertexColors: true, transparent: true, opacity: 0.78,
+  depthWrite: false, fog: false, blending: THREE.AdditiveBlending
+});
+const stars = new THREE.Points(starGeo, starMat);
+scene.add(stars);
+
+function radialTexture(stops, size = 256) {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = size;
+  const ctx = canvas.getContext('2d');
+  const g = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  for (const [at, c] of stops) g.addColorStop(at, c);
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, size, size);
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+const glowTexture = radialTexture([
+  [0, 'rgba(255,244,205,1)'], [0.12, 'rgba(255,196,105,.85)'],
+  [0.38, 'rgba(255,145,55,.22)'], [1, 'rgba(255,120,35,0)']
+]);
+
+function moonTexture() {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 512;
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, 512, 512);
+  ctx.save();
+  ctx.beginPath(); ctx.arc(256, 256, 238, 0, TAU); ctx.clip();
+  const g = ctx.createRadialGradient(205, 185, 15, 256, 256, 250);
+  g.addColorStop(0, '#fff9e8'); g.addColorStop(0.55, '#e8e8dc'); g.addColorStop(1, '#b9c9d5');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, 512, 512);
+  for (let i = 0; i < 85; i++) {
+    const x = range(35, 477), y = range(35, 477), r = range(3, 28);
+    if (Math.hypot(x - 256, y - 256) > 225) continue;
+    const cg = ctx.createRadialGradient(x - r * .25, y - r * .25, 0, x, y, r);
+    cg.addColorStop(0, 'rgba(110,137,153,.13)');
+    cg.addColorStop(0.65, 'rgba(130,151,160,.07)');
+    cg.addColorStop(1, 'rgba(255,255,245,0)');
+    ctx.fillStyle = cg; ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fill();
+  }
+  ctx.restore();
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+const moonPosition = new V3(-11, 17.5, -38);
+const moonGlow = new THREE.Sprite(new THREE.SpriteMaterial({
+  map: radialTexture([[0, 'rgba(255,241,211,.42)'], [.35, 'rgba(206,220,235,.16)'], [1, 'rgba(170,190,220,0)']]),
+  transparent: true, opacity: 0.32, depthWrite: false, fog: false,
+  blending: THREE.AdditiveBlending, toneMapped: false
+}));
+moonGlow.position.copy(moonPosition).add(new V3(0, 0, -0.3));
+moonGlow.scale.set(24, 24, 1);
+scene.add(moonGlow);
+const moon = new THREE.Sprite(new THREE.SpriteMaterial({
+  map: moonTexture(), transparent: true, depthWrite: false, fog: false, toneMapped: false
+}));
+moon.position.copy(moonPosition);
+moon.scale.set(17.5, 17.5, 1);
+scene.add(moon);
+
+// Concentric ink-wash ridges remain coherent through a full orbit.
+function mountainRing(radius, base, amp, hex, opacity, phase) {
+  const n = 256;
+  const pos = [], idx = [];
+  for (let i = 0; i <= n; i++) {
+    const a = i / n * TAU;
+    const ridge = base + amp * (0.42 + 0.22 * Math.sin(a * 5 + phase) + 0.16 * Math.sin(a * 11 - phase) + 0.12 * Math.sin(a * 19 + phase * 2));
+    const x = Math.cos(a) * radius, z = Math.sin(a) * radius;
+    pos.push(x, -19, z, x, ridge, z);
+    if (i < n) {
+      const k = i * 2;
+      idx.push(k, k + 1, k + 2, k + 1, k + 3, k + 2);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setIndex(idx); g.computeVertexNormals();
+  const m = new THREE.Mesh(g, new THREE.MeshBasicMaterial({
+    color: hex, transparent: true, opacity, side: THREE.DoubleSide,
+    depthWrite: false, fog: true
+  }));
+  m.renderOrder = -8;
+  scene.add(m);
+}
+mountainRing(72, -3.5, 10, 0x8793a5, 0.34, 0.4);
+mountainRing(91, -4.5, 13, 0x5d6e88, 0.46, 2.1);
+mountainRing(112, -5.5, 16, 0x354a68, 0.58, 4.4);
+mountainRing(135, -7, 18, 0x23364f, 0.62, 1.2);
+
+// Soft cloud texture, reused by horizontal cloud banks and vertical mist.
+function cloudTexture() {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 256;
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, 256, 256);
+  for (let i = 0; i < 34; i++) {
+    const x = range(35, 221), y = range(65, 191), r = range(18, 65);
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, 'rgba(255,255,255,.22)');
+    g.addColorStop(.45, 'rgba(255,255,255,.12)');
+    g.addColorStop(1, 'rgba(255,255,255,0)');
+    ctx.fillStyle = g; ctx.fillRect(x - r, y - r, r * 2, r * 2);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+const cloudTex = cloudTexture();
+const clouds = [];
+const cloudGeo = new THREE.PlaneGeometry(1, 1);
+for (let i = 0; i < 58; i++) {
+  const mat = new THREE.MeshBasicMaterial({
+    map: cloudTex, color: choose([0xc4d1df, 0xd9d5d5, 0xe7c5b5, 0xaebfd3]),
+    transparent: true, opacity: range(.16, .34), depthWrite: false,
+    side: THREE.DoubleSide, fog: true
+  });
+  const m = new THREE.Mesh(cloudGeo, mat);
+  const a = rnd() * TAU, r = range(8, 58);
+  m.position.set(Math.cos(a) * r, range(-8, -2.8), Math.sin(a) * r);
+  m.rotation.x = -Math.PI / 2;
+  m.rotation.z = rnd() * TAU;
+  m.scale.set(range(9, 24), range(5, 14), 1);
+  m.userData = { x: m.position.x, z: m.position.z, phase: rnd() * TAU, speed: range(.015, .05) };
+  scene.add(m); clouds.push(m);
+}
+for (let i = 0; i < 28; i++) {
+  const mat = new THREE.SpriteMaterial({
+    map: cloudTex, color: choose([0xc6d3e1, 0xe4c9bd]), transparent: true,
+    opacity: range(.1, .24), depthWrite: false, fog: true
+  });
+  const s = new THREE.Sprite(mat);
+  const a = rnd() * TAU, r = range(12, 48);
+  s.position.set(Math.cos(a) * r, range(-6, -1), Math.sin(a) * r);
+  s.scale.set(range(8, 18), range(2.5, 5), 1);
+  s.userData = { x: s.position.x, z: s.position.z, phase: rnd() * TAU, speed: range(.02, .06) };
+  scene.add(s); clouds.push(s);
+}
+
+// Lighting: cool moon key, blue ambient fill, and small warm practicals.
+scene.add(new THREE.HemisphereLight(0x91a9d2, 0x252d38, .68));
+const moonLight = new THREE.DirectionalLight(0xc4d3ff, 1.4);
+moonLight.position.set(-18, 28, -22);
+moonLight.castShadow = true;
+moonLight.shadow.mapSize.set(2048, 2048);
+moonLight.shadow.camera.left = -28; moonLight.shadow.camera.right = 28;
+moonLight.shadow.camera.top = 30; moonLight.shadow.camera.bottom = -20;
+moonLight.shadow.camera.near = 1; moonLight.shadow.camera.far = 90;
+moonLight.shadow.bias = -0.00025;
+moonLight.shadow.normalBias = 0.035;
+scene.add(moonLight);
+const duskFill = new THREE.DirectionalLight(0xe7a17f, 0.28);
+duskFill.position.set(20, 8, 25);
+scene.add(duskFill);
+
+// Materials are deliberately shared by the repeated architectural elements.
+const whiteMetal = new THREE.MeshPhysicalMaterial({
+  color: 0xeeeDE8, metalness: 0.58, roughness: 0.3,
+  clearcoat: 0.32, clearcoatRoughness: 0.28, envMapIntensity: .9
+});
+const roofMetal = new THREE.MeshPhysicalMaterial({
+  color: 0xf4f1e9, metalness: 0.68, roughness: 0.24,
+  clearcoat: 0.42, clearcoatRoughness: 0.2, envMapIntensity: 1.05,
+  side: THREE.DoubleSide
+});
+const roofUnder = new THREE.MeshStandardMaterial({
+  color: 0x9b9388, metalness: 0.55, roughness: 0.48,
+  emissive: 0x3d1f0e, emissiveIntensity: 0.18, side: THREE.BackSide
+});
+const seamMat = new THREE.MeshStandardMaterial({ color: 0x3e4248, metalness: 0.65, roughness: 0.42 });
+const darkMetal = new THREE.MeshStandardMaterial({ color: 0x252c33, metalness: 0.72, roughness: 0.36 });
+const bronze = new THREE.MeshStandardMaterial({ color: 0x9a6535, metalness: 0.86, roughness: 0.28, envMapIntensity: 1.2 });
+const spireMetal = new THREE.MeshStandardMaterial({ color: 0xb9c4c9, metalness: 0.94, roughness: 0.23, envMapIntensity: 1.4 });
+const warmGlow = new THREE.MeshStandardMaterial({
+  color: 0xffc46f, emissive: 0xff9d42, emissiveIntensity: 4.2, roughness: 0.35
+});
+const whiteLight = new THREE.MeshStandardMaterial({
+  color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 7, roughness: 0.2
+});
+const stone = new THREE.MeshStandardMaterial({ color: 0x59616a, roughness: 0.96, metalness: 0.02 });
+const stoneLight = new THREE.MeshStandardMaterial({ color: 0x737b80, roughness: 0.94, metalness: 0.02 });
+const vermilion = new THREE.MeshStandardMaterial({ color: 0xb94332, roughness: 0.42, metalness: 0.18, emissive: 0x2b0804, emissiveIntensity: 0.18 });
+const bark = new THREE.MeshStandardMaterial({ color: 0x3b3435, roughness: 0.98 });
+const pineNeedles = new THREE.MeshStandardMaterial({ color: 0x294743, roughness: 0.92 });
+
+// The cliff is a jagged radial mesh with a separate, quiet top plane.
+function cliffGeometry() {
+  const n = 96, rows = 15, pos = [], idx = [];
+  for (let j = 0; j <= rows; j++) {
+    const t = j / rows;
+    for (let i = 0; i <= n; i++) {
+      const a = i / n * TAU;
+      const jag = Math.sin(a * 7 + t * 4) * .65 + Math.sin(a * 13 - t * 7) * .35 + Math.sin(a * 23 + t * 11) * .18;
+      const r = 15.2 * (1 - t * .28) + jag * (0.35 + t * 1.1);
+      const y = -t * 15 + (j === 0 ? Math.sin(a * 9) * .08 : jag * .32);
+      pos.push(Math.cos(a) * r, y, Math.sin(a) * r);
+    }
+  }
+  for (let j = 0; j < rows; j++) for (let i = 0; i < n; i++) {
+    const a = j * (n + 1) + i, b = a + n + 1;
+    idx.push(a, a + 1, b, b, a + 1, b + 1);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setIndex(idx); g.computeVertexNormals();
+  return g;
+}
+const cliff = new THREE.Mesh(cliffGeometry(), new THREE.MeshStandardMaterial({
+  color: 0x35404d, roughness: 0.98, metalness: 0.03, flatShading: true
+}));
+cliff.castShadow = true; cliff.receiveShadow = true;
+scene.add(cliff);
+const topGeo = new THREE.CircleGeometry(15.1, 96);
+const topPos = topGeo.attributes.position;
+for (let i = 0; i < topPos.count; i++) {
+  const x = topPos.getX(i), y = topPos.getY(i);
+  const a = Math.atan2(y, x);
+  const f = 1 + .025 * Math.sin(a * 7) + .018 * Math.sin(a * 13);
+  topPos.setXY(i, x * f, y * f);
+}
+topGeo.computeVertexNormals();
+const cliffTop = new THREE.Mesh(topGeo, new THREE.MeshStandardMaterial({ color: 0x48535b, roughness: 0.98 }));
+cliffTop.rotation.x = -Math.PI / 2;
+cliffTop.position.y = .015;
+cliffTop.receiveShadow = true;
+scene.add(cliffTop);
+for (let i = 0; i < 34; i++) {
+  const a = rnd() * TAU, r = range(11.5, 15.5);
+  const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(range(.35, 1.25), 0), stone);
+  rock.position.set(Math.cos(a) * r, range(-1.8, .1), Math.sin(a) * r);
+  rock.scale.set(range(.7, 1.8), range(.5, 1.5), range(.7, 1.6));
+  rock.rotation.set(rnd() * 2, rnd() * 2, rnd() * 2);
+  rock.castShadow = true; rock.receiveShadow = true;
+  scene.add(rock);
+}
+
+// A radial contact shadow makes the recessed plinth read as a dark floating ring.
+const contactShadow = new THREE.Mesh(
+  new THREE.PlaneGeometry(13, 13),
+  new THREE.MeshBasicMaterial({ map: radialTexture([[0, 'rgba(0,0,0,.72)'], [.45, 'rgba(0,0,0,.4)'], [1, 'rgba(0,0,0,0)']]), transparent: true, depthWrite: false, opacity: .72 })
+);
+contactShadow.rotation.x = -Math.PI / 2;
+contactShadow.position.y = .035;
+scene.add(contactShadow);
+const plinth = new THREE.Group();
+const plinthLower = new THREE.Mesh(new THREE.CylinderGeometry(4.15, 4.15, .28, 96), darkMetal);
+plinthLower.position.y = .18; plinth.add(plinthLower);
+const plinthBody = new THREE.Mesh(new THREE.CylinderGeometry(5.0, 4.85, .38, 96), darkMetal);
+plinthBody.position.y = .43; plinthBody.castShadow = true; plinthBody.receiveShadow = true; plinth.add(plinthBody);
+const plinthTop = new THREE.Mesh(new THREE.CylinderGeometry(4.62, 4.62, .14, 96), whiteMetal);
+plinthTop.position.y = .69; plinthTop.castShadow = true; plinthTop.receiveShadow = true; plinth.add(plinthTop);
+const plinthRing = new THREE.Mesh(new THREE.TorusGeometry(4.58, .075, 8, 96), seamMat);
+plinthRing.rotation.x = Math.PI / 2; plinthRing.position.y = .79; plinth.add(plinthRing);
+scene.add(plinth);
+
+// Pagoda: four broad rounded slabs, fine perforations, knife-edge roofs and bells.
+const tower = new THREE.Group();
+scene.add(tower);
+const tierBases = [1.0, 5.25, 9.5, 13.75];
+const tierWidths = [8.8, 8.35, 7.9, 7.45];
+const tierHeight = 3.6;
+const roofYs = [];
+const bells = [];
+const tierLights = [];
+const holeMatrices = [];
+const holeGlowMatrices = [];
+const yAxis = new V3(0, 1, 0);
+
+function roundedSlab(w, h, y, mat, radius = .38) {
+  const m = new THREE.Mesh(new RoundedBoxGeometry(w, h, w, 5, radius), mat);
+  m.position.y = y;
+  m.castShadow = true; m.receiveShadow = true;
+  tower.add(m);
+  return m;
+}
+function faceQuaternion(face) {
+  if (face === 0) return new THREE.Quaternion(); // front, +Z
+  if (face === 1) return new THREE.Quaternion().setFromAxisAngle(yAxis, Math.PI); // back
+  if (face === 2) return new THREE.Quaternion().setFromAxisAngle(yAxis, Math.PI / 2); // right
+  return new THREE.Quaternion().setFromAxisAngle(yAxis, -Math.PI / 2); // left
+}
+function facePosition(face, along, y, w, offset = 0) {
+  const d = w / 2 + offset;
+  if (face === 0) return new V3(along, y, d);
+  if (face === 1) return new V3(-along, y, -d);
+  if (face === 2) return new V3(d, y, -along);
+  return new V3(-d, y, along);
+}
+function queueHole(face, along, y, w, radius, glow = false) {
+  const q = faceQuaternion(face);
+  const p = facePosition(face, along, y, w, glow ? .022 : .016);
+  const s = new V3(radius, radius, radius);
+  const m = new THREE.Matrix4().compose(p, q, s);
+  (glow ? holeGlowMatrices : holeMatrices).push(m);
+}
+function addPerforations(w, base) {
+  const flat = w - 1.25;
+  const cols = Math.max(15, Math.floor(flat / .29) + 1);
+  const rows = 4;
+  for (let face = 0; face < 4; face++) {
+    for (let row = 0; row < rows; row++) {
+      const y = base + .38 + row * .225;
+      for (let col = 0; col < cols; col++) {
+        const along = (col / (cols - 1) - .5) * flat;
+        queueHole(face, along, y, w, .078, false);
+        queueHole(face, along, y, w, .043, true);
+      }
+    }
+  }
+}
+function roofPoint(half, theta, r = 1) {
+  const c = Math.cos(theta), s = Math.sin(theta);
+  const exponent = .58;
+  const x = half * Math.sign(c) * Math.pow(Math.abs(c), exponent) * r;
+  const z = half * Math.sign(s) * Math.pow(Math.abs(s), exponent) * r;
+  return new V3(x, 0, z);
+}
+function createRoof(half, y, lift, index) {
+  const segments = 128, rings = 14;
+  const pos = [0, y + .34, 0], uv = [.5, .5], idx = [];
+  for (let ring = 1; ring <= rings; ring++) {
+    const r = ring / rings;
+    for (let i = 0; i < segments; i++) {
+      const a = i / segments * TAU;
+      const p = roofPoint(half, a, r);
+      const corner = Math.pow(Math.abs(Math.sin(a * 2)), 7);
+      const py = y + .34 * (1 - r) + lift * corner * Math.pow(r, 3.2);
+      pos.push(p.x, py, p.z);
+      uv.push(p.x / (half * 2) + .5, p.z / (half * 2) + .5);
+    }
+  }
+  for (let i = 0; i < segments; i++) idx.push(0, 1 + (i + 1) % segments, 1 + i);
+  for (let ring = 1; ring < rings; ring++) {
+    const a0 = 1 + (ring - 1) * segments, b0 = 1 + ring * segments;
+    for (let i = 0; i < segments; i++) {
+      const j = (i + 1) % segments;
+      idx.push(a0 + i, a0 + j, b0 + i, a0 + j, b0 + j, b0 + i);
+    }
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  g.setIndex(idx); g.computeVertexNormals();
+  const top = new THREE.Mesh(g, roofMetal);
+  top.castShadow = true; top.receiveShadow = true;
+  tower.add(top);
+  const under = new THREE.Mesh(g, roofUnder);
+  under.position.y = -.022;
+  tower.add(under);
+  const edgePoints = [];
+  for (let i = 0; i <= segments; i++) {
+    const a = i / segments * TAU;
+    const p = roofPoint(half, a);
+    const corner = Math.pow(Math.abs(Math.sin(a * 2)), 7);
+    edgePoints.push(new V3(p.x, y + lift * corner + .008, p.z));
+  }
+  const edge = new THREE.Line(new THREE.BufferGeometry().setFromPoints(edgePoints), new THREE.LineBasicMaterial({ color: 0xe6e3dc, transparent: true, opacity: .82 }));
+  tower.add(edge);
+  const lowerEdge = new THREE.Line(new THREE.BufferGeometry().setFromPoints(edgePoints.map(p => p.clone().add(new V3(0, -.035, 0)))), new THREE.LineBasicMaterial({ color: 0x4b4c4d, transparent: true, opacity: .65 }));
+  tower.add(lowerEdge);
+  const spill = new THREE.Mesh(new THREE.PlaneGeometry(half * 1.65, half * 1.65), new THREE.MeshBasicMaterial({
+    map: glowTexture, color: 0xffb45f, transparent: true, opacity: .1,
+    blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide
+  }));
+  spill.rotation.x = -Math.PI / 2; spill.position.y = y - .045;
+  tower.add(spill);
+  // Four independently pivoted bronze bells at the lifted corners.
+  for (let k = 0; k < 4; k++) {
+    const a = Math.PI / 4 + k * Math.PI / 2;
+    const p = roofPoint(half, a);
+    const cornerY = y + lift;
+    const pivot = new THREE.Group();
+    pivot.position.set(p.x, cornerY - .02, p.z);
+    const chain = new THREE.Mesh(new THREE.CylinderGeometry(.014, .014, .58, 6), bronze);
+    chain.position.y = -.29; pivot.add(chain);
+    const bell = new THREE.Mesh(new THREE.CylinderGeometry(.11, .19, .26, 16, 1, true), bronze);
+    bell.position.y = -.67; bell.castShadow = true; pivot.add(bell);
+    const rim = new THREE.Mesh(new THREE.TorusGeometry(.18, .022, 6, 16), bronze);
+    rim.rotation.x = Math.PI / 2; rim.position.y = -.8; pivot.add(rim);
+    const clapper = new THREE.Mesh(new THREE.SphereGeometry(.045, 8, 6), darkMetal);
+    clapper.position.y = -.84; pivot.add(clapper);
+    pivot.userData.phase = index * 1.7 + k * 1.31;
+    tower.add(pivot); bells.push(pivot);
+  }
+  roofYs.push(y);
+}
+
+for (let i = 0; i < 4; i++) {
+  const w = tierWidths[i], base = tierBases[i];
+  roundedSlab(w, tierHeight, base + tierHeight / 2, whiteMetal, .42);
+  // A recessed horizontal shadow gap separates the perforated lower band.
+  roundedSlab(w + .018, .055, base + 1.29, seamMat, .42);
+  roundedSlab(w - .055, 1.12, base + .64, whiteMetal, .4);
+  addPerforations(w, base);
+  // Fine vertical folded-panel joints, kept subordinate to the silhouette.
+  for (let face = 0; face < 4; face++) {
+    for (const along of [-w * .29, w * .29]) {
+      const p = facePosition(face, along, base + 2.35, w, .012);
+      const joint = new THREE.Mesh(new THREE.BoxGeometry(.022, 1.85, .018), seamMat);
+      joint.position.copy(p); joint.quaternion.copy(faceQuaternion(face));
+      tower.add(joint);
+    }
+  }
+  const roofY = base + tierHeight + .06;
+  createRoof(w * .69, roofY, .92 - i * .035, i);
+  const innerLight = new THREE.PointLight(0xffad55, 24, 8.5, 2);
+  innerLight.position.set(0, base + .72, 0);
+  tower.add(innerLight); tierLights.push(innerLight);
+  const eaveLight = new THREE.PointLight(0xffbd72, 13, 7, 2);
+  eaveLight.position.set(0, roofY - .18, 0);
+  tower.add(eaveLight);
+  // The single steady white point low on the front of every tier.
+  const point = new THREE.Mesh(new THREE.SphereGeometry(.058, 12, 8), whiteLight);
+  point.position.set(0, base + .19, w / 2 + .07); tower.add(point);
+  const pointGlow = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: glowTexture, color: 0xeaf4ff, transparent: true, opacity: .65,
+    blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false
+  }));
+  pointGlow.position.copy(point.position).add(new V3(0, 0, .035));
+  pointGlow.scale.set(.52, .52, 1); tower.add(pointGlow);
+}
+// Build the two instanced perforation layers only after all tiers are queued.
+const holeMesh = new THREE.InstancedMesh(new THREE.CircleGeometry(1, 12), new THREE.MeshStandardMaterial({
+  color: 0x4b3b31, metalness: .25, roughness: .55, emissive: 0x1e0d05, emissiveIntensity: .35
+}), holeMatrices.length);
+const holeGlowMesh = new THREE.InstancedMesh(new THREE.CircleGeometry(1, 12), warmGlow, holeGlowMatrices.length);
+for (let i = 0; i < holeMatrices.length; i++) holeMesh.setMatrixAt(i, holeMatrices[i]);
+for (let i = 0; i < holeGlowMatrices.length; i++) holeGlowMesh.setMatrixAt(i, holeGlowMatrices[i]);
+holeMesh.instanceMatrix.needsUpdate = true; holeGlowMesh.instanceMatrix.needsUpdate = true;
+tower.add(holeMesh, holeGlowMesh);
+
+// Slender stacked-ring spire, with no carved ornament.
+const spireBase = roofYs[3] + .34;
+const spire = new THREE.Group();
+const mast = new THREE.Mesh(new THREE.CylinderGeometry(.055, .085, 5.0, 12), spireMetal);
+mast.position.y = 2.5; mast.castShadow = true; spire.add(mast);
+for (let i = 0; i < 10; i++) {
+  const r = .62 - i * .043;
+  const ring = new THREE.Mesh(new THREE.TorusGeometry(r, .032, 8, 32), spireMetal);
+  ring.rotation.x = Math.PI / 2; ring.position.y = .35 + i * .39;
+  ring.castShadow = true; spire.add(ring);
+}
+const finial = new THREE.Mesh(new THREE.SphereGeometry(.12, 16, 10), spireMetal);
+finial.position.y = 5.08; spire.add(finial);
+spire.position.y = spireBase;
+tower.add(spire);
+
+// Worn stair treads and a vermilion gate on the front-right approach.
+const stairs = new THREE.Group();
+scene.add(stairs);
+const stairX = 4.25;
+for (let i = 0; i < 14; i++) {
+  const top = .12 + i * .055;
+  const step = new THREE.Mesh(new THREE.BoxGeometry(range(2.85, 3.2), top, .78), i % 3 === 0 ? stoneLight : stone);
+  step.position.set(stairX + range(-.05, .05), top / 2, 14.6 - i * .72);
+  step.rotation.y = range(-.018, .018);
+  step.castShadow = true; step.receiveShadow = true; stairs.add(step);
+}
+function tubeBetween(points, radius, mat, parent, segments = 20) {
+  const curve = new THREE.CatmullRomCurve3(points);
+  const mesh = new THREE.Mesh(new THREE.TubeGeometry(curve, segments, radius, 8, false), mat);
+  mesh.castShadow = true; parent.add(mesh); return mesh;
+}
+const torii = new THREE.Group();
+torii.position.set(stairX, .38, 10.45);
+for (const x of [-1.58, 1.58]) {
+  const pillar = new THREE.Mesh(new THREE.CylinderGeometry(.15, .19, 4.15, 12), vermilion);
+  pillar.position.set(x, 2.08, 0); pillar.castShadow = true; torii.add(pillar);
+  const foot = new THREE.Mesh(new THREE.CylinderGeometry(.25, .28, .18, 12), darkMetal);
+  foot.position.set(x, .06, 0); torii.add(foot);
+}
+tubeBetween([new V3(-2.15, 4.18, 0), new V3(-1.25, 4.34, 0), new V3(0, 4.4, 0), new V3(1.25, 4.34, 0), new V3(2.15, 4.18, 0)], .16, vermilion, torii, 24);
+const tieBeam = new THREE.Mesh(new THREE.BoxGeometry(3.65, .22, .28), vermilion);
+tieBeam.position.y = 3.48; tieBeam.castShadow = true; torii.add(tieBeam);
+const gatePlaque = new THREE.Mesh(new THREE.BoxGeometry(.42, .62, .12), darkMetal);
+gatePlaque.position.set(0, 3.86, .02); torii.add(gatePlaque);
+scene.add(torii);
+
+// Stone lanterns with independent flame rhythm and warm pools of light.
+const flames = [];
+function stoneLantern(x, y, z, phase, withLight = true) {
+  const g = new THREE.Group(); g.position.set(x, y, z);
+  const base = new THREE.Mesh(new THREE.BoxGeometry(.68, .18, .68), stone); base.position.y = .09; g.add(base);
+  const shaft = new THREE.Mesh(new THREE.CylinderGeometry(.12, .17, .92, 8), stoneLight); shaft.position.y = .63; g.add(shaft);
+  const chamber = new THREE.Mesh(new THREE.BoxGeometry(.56, .46, .56), stone); chamber.position.y = 1.28; g.add(chamber);
+  const opening = new THREE.Mesh(new THREE.BoxGeometry(.34, .25, .575), new THREE.MeshStandardMaterial({ color: 0x5b3520, emissive: 0xff8b35, emissiveIntensity: 1.8 }));
+  opening.position.y = 1.28; g.add(opening);
+  const cap = new THREE.Mesh(new THREE.ConeGeometry(.53, .26, 4), stoneLight); cap.position.y = 1.64; cap.rotation.y = Math.PI / 4; g.add(cap);
+  const knob = new THREE.Mesh(new THREE.SphereGeometry(.09, 8, 6), stone); knob.position.y = 1.84; g.add(knob);
+  const flame = new THREE.Mesh(new THREE.SphereGeometry(.075, 10, 8), new THREE.MeshBasicMaterial({ color: 0xffd18a, toneMapped: false }));
+  flame.scale.set(.7, 1.5, .7); flame.position.set(0, 1.3, .31); g.add(flame);
+  const glow = new THREE.Sprite(new THREE.SpriteMaterial({ map: glowTexture, color: 0xffa34d, transparent: true, opacity: .48, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false }));
+  glow.position.set(0, 1.3, .34); glow.scale.set(1.25, 1.25, 1); g.add(glow);
+  let light = null;
+  if (withLight) {
+    light = new THREE.PointLight(0xff9b45, 7, 4.5, 2); light.position.set(0, 1.35, .35); g.add(light);
+  }
+  g.traverse(o => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+  scene.add(g);
+  flames.push({ flame, glow, light, phase, base: 7 });
+}
+for (let i = 0; i < 7; i++) {
+  const z = 13.7 - i * 1.35;
+  const y = Math.max(0, .12 + (14.6 - z) / .72 * .055);
+  stoneLantern(stairX - 2.0, y, z, i * 1.7, i % 2 === 0);
+  stoneLantern(stairX + 2.0, y, z + .25, i * 1.7 + .8, i % 2 === 1);
+}
+
+// A still, reflective koi pond with a thin animated water skin.
+const pondCenter = new V3(-6.8, 0, 6.7);
+const pondGeo = new THREE.CircleGeometry(3.45, 80);
+const reflector = new Reflector(pondGeo, {
+  textureWidth: 512, textureHeight: 512, clipBias: .003, color: 0x8299aa
+});
+reflector.rotation.x = -Math.PI / 2;
+reflector.scale.set(1.25, .86, 1);
+reflector.position.set(pondCenter.x, .17, pondCenter.z);
+scene.add(reflector);
+const waterMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  uniforms: { time: { value: 0 } },
+  vertexShader: `varying vec2 vUv; void main(){vUv=uv;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}`,
+  fragmentShader: `
+    varying vec2 vUv; uniform float time;
+    void main(){
+      vec2 p=vUv-.5; float r=length(p);
+      float ripple=sin(r*105.0-time*2.2+sin(p.x*18.0))*0.5+0.5;
+      float fine=sin((p.x+p.y)*150.0+time*1.4)*0.5+0.5;
+      vec3 c=mix(vec3(.12,.25,.31),vec3(.43,.65,.69),ripple*.55+fine*.15);
+      float a=(.12+ripple*.055+fine*.025)*smoothstep(.52,.25,r);
+      gl_FragColor=vec4(c,a);
+    }
+  `
+});
+const waterSkin = new THREE.Mesh(pondGeo, waterMat);
+waterSkin.rotation.x = -Math.PI / 2; waterSkin.scale.set(1.25, .86, 1);
+waterSkin.position.set(pondCenter.x, .285, pondCenter.z);
+scene.add(waterSkin);
+const pondRim = new THREE.Mesh(new THREE.TorusGeometry(3.48, .16, 8, 96), stone);
+pondRim.rotation.x = Math.PI / 2; pondRim.scale.set(1.25, .86, 1);
+pondRim.position.set(pondCenter.x, .2, pondCenter.z); pondRim.receiveShadow = true; scene.add(pondRim);
+for (let i = 0; i < 25; i++) {
+  const a = i / 25 * TAU;
+  const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(range(.18, .34), 0), i % 3 ? stone : stoneLight);
+  rock.position.set(pondCenter.x + Math.cos(a) * 4.35, .22, pondCenter.z + Math.sin(a) * 2.98);
+  rock.scale.y = .55; rock.rotation.set(rnd(), rnd(), rnd()); rock.castShadow = true; scene.add(rock);
+}
+const koi = [];
+const koiBodyGeo = new THREE.SphereGeometry(1, 14, 8);
+const koiTailGeo = new THREE.ConeGeometry(.14, .3, 3);
+for (let i = 0; i < 9; i++) {
+  const g = new THREE.Group();
+  const mat = new THREE.MeshStandardMaterial({ color: i % 3 === 0 ? 0xe7d7bd : 0xc65b3f, roughness: .55, metalness: .05 });
+  const body = new THREE.Mesh(koiBodyGeo, mat); body.scale.set(.4, .065, .14); g.add(body);
+  const patch = new THREE.Mesh(koiBodyGeo, new THREE.MeshStandardMaterial({ color: 0xf1e5cf, roughness: .6 }));
+  patch.scale.set(.17, .068, .145); patch.position.x = .08; g.add(patch);
+  const tail = new THREE.Mesh(koiTailGeo, mat); tail.rotation.z = -Math.PI / 2; tail.position.x = -.43; g.add(tail);
+  g.userData = { phase: rnd() * TAU, speed: range(.18, .34), rx: range(1.3, 3.3), rz: range(.8, 2.1), tail };
+  g.position.y = .255; scene.add(g); koi.push(g);
+}
+// Arched vermilion bridge: individual deck boards follow the same curve as the rails.
+const bridge = new THREE.Group();
+const bridgeZ = pondCenter.z + .15;
+const bridgeSpan = 5.7, bridgeRise = 1.05;
+function bridgeY(t) { return .38 + Math.sin(t * Math.PI) * bridgeRise; }
+for (let i = 0; i < 15; i++) {
+  const t = i / 14;
+  const x = pondCenter.x + (t - .5) * bridgeSpan;
+  const plank = new THREE.Mesh(new THREE.BoxGeometry(.43, .12, 1.28), vermilion);
+  plank.position.set(x, bridgeY(t), bridgeZ);
+  plank.rotation.z = Math.atan2(bridgeRise * Math.PI * Math.cos(t * Math.PI) / bridgeSpan, 1);
+  plank.castShadow = true; bridge.add(plank);
+}
+for (const side of [-1, 1]) {
+  const z = bridgeZ + side * .7;
+  const railPoints = [];
+  for (let i = 0; i <= 20; i++) {
+    const t = i / 20;
+    railPoints.push(new V3(pondCenter.x + (t - .5) * bridgeSpan, bridgeY(t) + .78, z));
+  }
+  tubeBetween(railPoints, .055, vermilion, bridge, 32);
+  for (const t of [.03, .25, .5, .75, .97]) {
+    const post = new THREE.Mesh(new THREE.CylinderGeometry(.045, .055, .82, 8), vermilion);
+    post.position.set(pondCenter.x + (t - .5) * bridgeSpan, bridgeY(t) + .4, z);
+    post.castShadow = true; bridge.add(post);
+  }
+}
+scene.add(bridge);
+
+// Branch geometry is merged per tree; blossom and needle clusters are instanced.
+function branchTube(points, radius, geometries) {
+  const curve = new THREE.CatmullRomCurve3(points);
+  geometries.push(new THREE.TubeGeometry(curve, 12, radius, 7, false));
+}
+function makeCherry(x, z, scale, phase) {
+  const g = new THREE.Group(); g.position.set(x, 0, z); g.scale.setScalar(scale);
+  const geos = [], blossoms = [];
+  function branch(start, dir, length, radius, depth) {
+    const end = start.clone().addScaledVector(dir, length);
+    const mid = start.clone().lerp(end, .52).add(new V3(range(-.18, .18), range(-.08, .18), range(-.18, .18)));
+    branchTube([start, mid, end], radius, geos);
+    if (depth <= 0) {
+      for (let j = 0; j < 9; j++) blossoms.push(end.clone().add(new V3(range(-.65, .65), range(-.35, .55), range(-.65, .65))));
+      return;
+    }
+    const axis = new V3(range(-1, 1), range(-.2, .2), range(-1, 1)).normalize();
+    for (let k = 0; k < 3; k++) {
+      const d = dir.clone().applyAxisAngle(axis, range(.35, .85)).add(new V3(range(-.25, .25), .18, range(-.25, .25))).normalize();
+      branch(end, d, length * range(.58, .74), radius * .64, depth - 1);
+    }
+  }
+  branch(new V3(0, 0, 0), new V3(range(-.3, .3), 1, range(-.18, .18)).normalize(), 3.1, .25, 3);
+  const trunk = new THREE.Mesh(mergeGeometries(geos), bark);
+  trunk.castShadow = true; trunk.receiveShadow = true; g.add(trunk);
+  const blossomMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: .88, metalness: 0, emissive: 0x3a101d, emissiveIntensity: .12 });
+  const inst = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1, 1), blossomMat, blossoms.length);
+  const dummy = new THREE.Object3D();
+  for (let i = 0; i < blossoms.length; i++) {
+    dummy.position.copy(blossoms[i]);
+    dummy.rotation.set(rnd() * 2, rnd() * 2, rnd() * 2);
+    const s = range(.16, .38); dummy.scale.set(s * range(.8, 1.3), s * range(.7, 1.1), s * range(.8, 1.3)); dummy.updateMatrix();
+    inst.setMatrixAt(i, dummy.matrix);
+    inst.setColorAt(i, color(choose([0xf4b6c8, 0xf7c6d2, 0xeaa2bb, 0xffd4dc, 0xd98fa9])));
+  }
+  inst.instanceMatrix.needsUpdate = true; if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
+  inst.castShadow = true; inst.receiveShadow = true; g.add(inst);
+  g.userData.phase = phase; g.userData.baseRotation = range(-.025, .025);
+  scene.add(g); return g;
+}
+const cherries = [
+  makeCherry(-10.2, 3.0, 1.12, .2),
+  makeCherry(9.7, -5.0, 1.0, 1.8),
+  makeCherry(-7.8, -9.0, .9, 3.1),
+  makeCherry(10.8, 5.0, .78, 4.4)
+];
+
+function makePine(x, y, z, scale, phase) {
+  const g = new THREE.Group(); g.position.set(x, y, z); g.scale.setScalar(scale);
+  const geos = [], needles = [];
+  function branch(start, dir, length, radius, depth) {
+    const end = start.clone().addScaledVector(dir, length);
+    const mid = start.clone().lerp(end, .5).add(new V3(range(-.15, .15), range(-.1, .1), range(-.15, .15)));
+    branchTube([start, mid, end], radius, geos);
+    if (depth <= 0) {
+      for (let j = 0; j < 4; j++) needles.push(end.clone().add(new V3(range(-.45, .45), range(-.1, .25), range(-.45, .45))));
+      return;
+    }
+    for (let k = 0; k < 2; k++) {
+      const d = dir.clone().add(new V3(range(-.8, .8), range(-.05, .35), range(-.8, .8))).normalize();
+      branch(end, d, length * .67, radius * .62, depth - 1);
+    }
+  }
+  branch(new V3(0, 0, 0), new V3(.65, .75, .12).normalize(), 3.0, .2, 3);
+  const trunk = new THREE.Mesh(mergeGeometries(geos), bark); trunk.castShadow = true; g.add(trunk);
+  const inst = new THREE.InstancedMesh(new THREE.IcosahedronGeometry(1, 1), pineNeedles, needles.length);
+  const dummy = new THREE.Object3D();
+  for (let i = 0; i < needles.length; i++) {
+    dummy.position.copy(needles[i]); dummy.rotation.set(rnd(), rnd(), rnd());
+    dummy.scale.set(range(.45, .85), range(.12, .25), range(.35, .7)); dummy.updateMatrix(); inst.setMatrixAt(i, dummy.matrix);
+  }
+  inst.instanceMatrix.needsUpdate = true; inst.castShadow = true; g.add(inst);
+  g.userData.phase = phase; scene.add(g); return g;
+}
+const pines = [
+  makePine(-12.3, -1.0, 3.8, 1.0, .4),
+  makePine(11.7, -2.0, -5.8, 1.15, 2.2),
+  makePine(8.8, -3.8, 10.5, .85, 4.0)
+];
+
+// Wind-borne petals use one instanced draw call and wrap through the whole scene.
+const petalCount = 460;
+const petalMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: .82, side: THREE.DoubleSide, transparent: true, opacity: .88 });
+const petals = new THREE.InstancedMesh(new THREE.PlaneGeometry(.18, .075), petalMat, petalCount);
+petals.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+const petalData = [];
+const petalDummy = new THREE.Object3D();
+for (let i = 0; i < petalCount; i++) {
+  petalData.push({ x: range(-23, 23), y: range(0, 20), z: range(-20, 22), fall: range(.12, .42), phase: rnd() * TAU, spin: range(.4, 1.8), size: range(.55, 1.35) });
+  petals.setColorAt(i, color(choose([0xf5b4c7, 0xffd0da, 0xe99bb5, 0xf8c2cf])));
+}
+if (petals.instanceColor) petals.instanceColor.needsUpdate = true;
+scene.add(petals);
+
+// A thin waterfall and its mist, both animated in shaders and particles.
+const waterfallMat = new THREE.ShaderMaterial({
+  transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  uniforms: { time: { value: 0 } },
+  vertexShader: `varying vec2 vUv; void main(){vUv=uv;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}`,
+  fragmentShader: `
+    varying vec2 vUv; uniform float time;
+    void main(){
+      float edge=smoothstep(0.0,.16,vUv.x)*smoothstep(0.0,.16,1.0-vUv.x);
+      float thread=pow(.5+.5*sin(vUv.y*115.0-time*5.0+sin(vUv.x*24.0)*2.0),7.0);
+      float endFade=smoothstep(0.0,.12,vUv.y)*smoothstep(0.0,.18,1.0-vUv.y);
+      vec3 c=mix(vec3(.25,.48,.63),vec3(.82,.93,1.0),thread);
+      gl_FragColor=vec4(c,edge*endFade*(.16+thread*.42));
+    }
+  `
+});
+const fallX = 12.0, fallZ = 4.0;
+const waterfall = new THREE.Mesh(new THREE.PlaneGeometry(1.15, 9.6, 1, 24), waterfallMat);
+waterfall.position.set(fallX, -4.5, fallZ); waterfall.rotation.y = .41; scene.add(waterfall);
+const waterfallThread = new THREE.Mesh(new THREE.PlaneGeometry(.22, 9.3), waterfallMat.clone());
+waterfallThread.material.uniforms.time = waterfallMat.uniforms.time;
+waterfallThread.position.set(fallX + .25, -4.35, fallZ + .02); waterfallThread.rotation.y = .41; scene.add(waterfallThread);
+const fallCount = 90, fallPositions = new Float32Array(fallCount * 3), fallData = [];
+for (let i = 0; i < fallCount; i++) {
+  fallData.push({ phase: rnd(), x: range(-.45, .45), z: range(-.12, .12), speed: range(.5, 1.2) });
+}
+const fallGeo = new THREE.BufferGeometry(); fallGeo.setAttribute('position', new THREE.BufferAttribute(fallPositions, 3));
+const fallPoints = new THREE.Points(fallGeo, new THREE.PointsMaterial({ color: 0xc4e2ed, size: .065, transparent: true, opacity: .65, depthWrite: false, blending: THREE.AdditiveBlending }));
+scene.add(fallPoints);
+for (let i = 0; i < 7; i++) {
+  const mist = new THREE.Sprite(new THREE.SpriteMaterial({ map: cloudTex, color: 0xb9d2df, transparent: true, opacity: .2, depthWrite: false }));
+  mist.position.set(fallX + range(-1.5, 1.5), -8.7 + range(-.7, .7), fallZ + range(-1, 1));
+  mist.scale.set(range(3, 6), range(1.5, 3), 1); mist.userData.phase = rnd() * TAU; scene.add(mist); clouds.push(mist);
+}
+
+// Cranes are small articulated silhouettes, initially arranged across the moon.
+const cranes = [];
+const craneMat = new THREE.MeshStandardMaterial({ color: 0x59636b, roughness: .8, metalness: .05, side: THREE.DoubleSide });
+function wingGeometry(side) {
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute([
+    0, 0, 0, -.2, 0, side * .13, -.08, .04, side * .88, .18, 0, side * .13
+  ], 3));
+  g.setIndex([0, 1, 2, 0, 2, 3]); g.computeVertexNormals(); return g;
+}
+for (let i = 0; i < 9; i++) {
+  const g = new THREE.Group();
+  const body = new THREE.Mesh(new THREE.CapsuleGeometry(.065, .34, 4, 8), craneMat);
+  body.rotation.z = Math.PI / 2; g.add(body);
+  const neck = new THREE.Mesh(new THREE.CylinderGeometry(.025, .035, .38, 6), craneMat);
+  neck.rotation.z = -Math.PI / 2; neck.position.set(.32, .1, 0); g.add(neck);
+  const head = new THREE.Mesh(new THREE.SphereGeometry(.065, 8, 6), craneMat); head.position.set(.53, .14, 0); g.add(head);
+  const beak = new THREE.Mesh(new THREE.ConeGeometry(.025, .22, 6), bronze); beak.rotation.z = -Math.PI / 2; beak.position.set(.7, .14, 0); g.add(beak);
+  const left = new THREE.Mesh(wingGeometry(-1), craneMat), right = new THREE.Mesh(wingGeometry(1), craneMat);
+  g.add(left, right);
+  for (const z of [-.035, .035]) {
+    const leg = new THREE.Mesh(new THREE.CylinderGeometry(.009, .009, .48, 5), craneMat);
+    leg.rotation.z = Math.PI / 2; leg.position.set(-.38, -.03, z); g.add(leg);
+  }
+  g.userData = { offset: 5 + i * 5.1, speed: range(1.0, 1.5), phase: rnd() * TAU, left, right, scale: range(.55, .85) };
+  g.scale.setScalar(g.userData.scale); scene.add(g); cranes.push(g);
+}
+
+// Post processing: bloom for practical lights, then a restrained optical vignette.
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+const bloom = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), .44, .55, 1.3);
+composer.addPass(bloom);
+const vignette = new ShaderPass({
+  uniforms: { tDiffuse: { value: null }, time: { value: 0 }, resolution: { value: new THREE.Vector2(window.innerWidth, window.innerHeight) } },
+  vertexShader: `varying vec2 vUv; void main(){vUv=uv;gl_Position=projectionMatrix*modelViewMatrix*vec4(position,1.0);}`,
+  fragmentShader: `
+    uniform sampler2D tDiffuse; uniform float time; uniform vec2 resolution; varying vec2 vUv;
+    void main(){
+      vec4 c=texture2D(tDiffuse,vUv);
+      float d=length((vUv-.5)*vec2(1.0,.82));
+      float v=1.0-smoothstep(.28,.78,d);
+      c.rgb*=mix(.7,1.0,v);
+      float grain=fract(sin(dot(vUv*resolution+time,vec2(12.9898,78.233)))*43758.5453);
+      c.rgb+=(grain-.5)*.004;
+      gl_FragColor=c;
+    }
+  `
+});
+composer.addPass(vignette);
+composer.addPass(new OutputPass());
+
+function updateScene(t) {
+  starMat.opacity = .7 + Math.sin(t * .37) * .08;
+  for (const c of clouds) {
+    const d = c.userData;
+    if (d && Number.isFinite(d.x)) {
+      c.position.x = d.x + Math.sin(t * d.speed + d.phase) * 2.2 + t * d.speed * .7;
+      c.position.z = d.z + Math.cos(t * d.speed * .7 + d.phase) * 1.1;
+    } else if (d) {
+      c.position.x += Math.sin(t * .2 + d.phase) * .0008;
+    }
+  }
+  for (const b of bells) {
+    b.rotation.z = Math.sin(t * 1.35 + b.userData.phase) * .13;
+    b.rotation.x = Math.sin(t * 1.07 + b.userData.phase * 1.4) * .085;
+  }
+  for (let i = 0; i < tierLights.length; i++) tierLights[i].intensity = 23 + Math.sin(t * 1.7 + i) * 1.5;
+  for (const f of flames) {
+    const flicker = .82 + .18 * Math.sin(t * 8.3 + f.phase) + .08 * Math.sin(t * 13.7 + f.phase * 2.1);
+    f.flame.scale.y = 1.25 + flicker * .45;
+    f.flame.scale.x = f.flame.scale.z = .65 + flicker * .12;
+    f.glow.material.opacity = .32 + flicker * .2;
+    if (f.light) f.light.intensity = f.base * flicker;
+  }
+  for (const g of cherries) {
+    g.rotation.z = g.userData.baseRotation + Math.sin(t * .55 + g.userData.phase) * .009;
+    g.rotation.x = Math.sin(t * .43 + g.userData.phase) * .006;
+  }
+  for (const g of pines) {
+    g.rotation.z = Math.sin(t * .48 + g.userData.phase) * .012;
+    g.rotation.x = Math.sin(t * .37 + g.userData.phase) * .008;
+  }
+  for (let i = 0; i < petalCount; i++) {
+    const p = petalData[i];
+    const y = ((p.y - t * p.fall + 22) % 22) - 2;
+    const x = p.x + Math.sin(t * .42 + p.phase) * 1.7 + Math.sin(t * .13 + p.phase) * 2.0;
+    const z = p.z + Math.cos(t * .31 + p.phase) * 1.3;
+    petalDummy.position.set(x, y, z);
+    petalDummy.rotation.set(t * p.spin + p.phase, t * p.spin * .7 + p.phase, Math.sin(t + p.phase) * 1.4);
+    petalDummy.scale.setScalar(p.size); petalDummy.updateMatrix(); petals.setMatrixAt(i, petalDummy.matrix);
+  }
+  petals.instanceMatrix.needsUpdate = true;
+  waterMat.uniforms.time.value = t;
+  waterfallMat.uniforms.time.value = t;
+  for (let i = 0; i < koi.length; i++) {
+    const k = koi[i], d = k.userData, a = t * d.speed + d.phase;
+    k.position.x = pondCenter.x + Math.cos(a) * d.rx;
+    k.position.z = pondCenter.z + Math.sin(a) * d.rz;
+    k.position.y = .255 + Math.sin(t * 1.4 + d.phase) * .012;
+    k.rotation.y = -Math.atan2(d.rz * Math.cos(a), -d.rx * Math.sin(a));
+    d.tail.rotation.y = Math.sin(t * 7 + d.phase) * .38;
+  }
+  for (let i = 0; i < fallCount; i++) {
+    const d = fallData[i];
+    const f = (d.phase + t * d.speed * .12) % 1;
+    fallPositions[i * 3] = fallX + d.x + Math.sin(t * 2 + i) * .025;
+    fallPositions[i * 3 + 1] = .1 - f * 9.2;
+    fallPositions[i * 3 + 2] = fallZ + d.z;
+  }
+  fallGeo.attributes.position.needsUpdate = true;
+  for (const c of cranes) {
+    const d = c.userData;
+    const x = -29 + ((d.offset + t * d.speed) % 58);
+    c.position.set(x, 16.2 + Math.sin(t * .35 + d.phase) * 1.3 + (d.offset % 3) * .55, -34.5 + Math.sin(d.phase) * 1.2);
+    c.rotation.y = -.08 + Math.sin(t * .2 + d.phase) * .04;
+    c.rotation.z = Math.sin(t * .5 + d.phase) * .035;
+    const flap = Math.sin(t * 4.2 + d.phase) * .48;
+    d.left.rotation.x = -flap; d.right.rotation.x = flap;
+  }
+  vignette.uniforms.time.value = t;
+}
+
+function resize() {
+  const w = window.innerWidth, h = window.innerHeight;
+  camera.aspect = w / h; camera.updateProjectionMatrix();
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.75));
+  renderer.setSize(w, h); composer.setSize(w, h);
+  vignette.uniforms.resolution.value.set(w, h);
+}
+window.addEventListener('resize', resize);
+
+const clock = new THREE.Clock();
+let elapsed = 0;
+updateScene(0);
+composer.render();
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), .05);
+  elapsed += dt;
+  controls.update();
+  updateScene(elapsed);
+  composer.render();
+}
+animate();
+</script>
+</body>
+</html>
